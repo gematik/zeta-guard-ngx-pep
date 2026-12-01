@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::ptr::{self, copy_nonoverlapping};
 
 use anyhow::{Result, bail};
-use nginx_sys::{ngx_buf_t, ngx_chain_t, ngx_http_output_filter};
+use nginx_sys::{ngx_buf_t, ngx_chain_t, ngx_http_output_filter, ngx_int_t};
 use ngx::core::Status;
 use ngx::http::{HTTPStatus, Request};
 use ngx_tickle::finalize_request;
@@ -56,6 +56,12 @@ impl Clone for PoolBuf {
         // which uses Body::Heap, never Body::Pool.
         unreachable!("PoolBuf::clone should never be called")
     }
+}
+
+/// NGX_AGAIN: the output did not fit the socket and is buffered; nginx sends the rest once the
+/// request is finalized.
+fn output_accepted(rc: ngx_int_t) -> bool {
+    rc == Status::NGX_OK.0 || rc == Status::NGX_AGAIN.0
 }
 
 /// Response body. Heap-allocated data gets copied to the pool on send.
@@ -124,7 +130,7 @@ impl Body {
 
                 let rc = ngx_http_output_filter(request.into(), &mut chain);
 
-                if rc != 0 {
+                if !output_accepted(rc) {
                     bail!("ngx_http_output_filter rc={rc}");
                 }
             } else {
@@ -142,7 +148,7 @@ impl Body {
 
                 let rc = ngx_http_output_filter(request.into(), &mut chain);
 
-                if rc != 0 {
+                if !output_accepted(rc) {
                     bail!("ngx_http_output_filter rc={rc}");
                 }
             };
@@ -202,7 +208,7 @@ impl Response {
         }
     }
     /// Send headers + body, caller must finalize afterwards.
-    #[instrument(skip(request))]
+    #[instrument(level = "debug", skip(request))]
     pub fn send(&self, request: &mut Request) -> Status {
         request.set_status(self.status);
 

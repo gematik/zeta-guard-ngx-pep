@@ -8,6 +8,7 @@
 .idea
 
 /.local/
+/.claude/
 
 # symlinks for load-dispenser
 /keystores

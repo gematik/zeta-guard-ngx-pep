@@ -52,10 +52,12 @@ use opentelemetry_proto::tonic::collector::trace::v1::{
 use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use opentelemetry_proto::tonic::metrics::v1::{Metric, metric, number_data_point};
+use opentelemetry_proto::tonic::trace::v1::Span;
 use tokio::time::{sleep, timeout};
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
+static SPANS: LazyLock<Mutex<Vec<Span>>> = LazyLock::new(Default::default);
 static LOGS: LazyLock<Mutex<Vec<LogRecord>>> = LazyLock::new(Default::default);
 /// Latest export per (metric name, `service.instance.id`): counters are cumulative, so the newest
 /// export of an instance wins, but every nginx worker exports its own stream, which must not
@@ -113,8 +115,15 @@ impl MetricsService for Receiver {
 impl TraceService for Receiver {
     async fn export(
         &self,
-        _request: Request<ExportTraceServiceRequest>,
+        request: Request<ExportTraceServiceRequest>,
     ) -> Result<Response<ExportTraceServiceResponse>, Status> {
+        let spans = request
+            .into_inner()
+            .resource_spans
+            .into_iter()
+            .flat_map(|r| r.scope_spans)
+            .flat_map(|s| s.spans);
+        SPANS.lock().unwrap().extend(spans);
         Ok(Response::new(Default::default()))
     }
 }
@@ -164,6 +173,44 @@ pub async fn wait_for_log(what: &str, pred: impl Fn(&LogRecord) -> bool) -> Resu
     .with_context(|| format!("no OTLP log record received: {what}"))
 }
 
+/// Waits for an exported span named `name` and returns it.
+pub async fn wait_for_span(name: &str) -> Result<Span> {
+    wait_for_span_where(name, |s| s.name == name).await
+}
+
+/// Waits for an exported span that satisfies `pred` and returns it.
+pub async fn wait_for_span_where(what: &str, pred: impl Fn(&Span) -> bool) -> Result<Span> {
+    timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(span) = SPANS.lock().unwrap().iter().find(|s| pred(s)) {
+                return span.clone();
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("no OTLP span received: {what}"))
+}
+
+/// All spans received so far.
+pub fn spans() -> Vec<Span> {
+    SPANS.lock().unwrap().clone()
+}
+
+/// Every attribute value of every span received so far, as text.
+pub fn span_attribute_values() -> Vec<String> {
+    SPANS
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s.attributes.iter())
+        .filter_map(|kv| match kv.value.as_ref()?.value.as_ref()? {
+            any_value::Value::StringValue(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Waits for a data point of the counter `name` whose attributes contain `key=value` and
 /// returns its (cumulative) value, summed over all exporting workers.
 pub async fn wait_for_counter(name: &str, key: &str, value: &str) -> Result<i64> {
@@ -195,11 +242,15 @@ pub async fn wait_for_counter(name: &str, key: &str, value: &str) -> Result<i64>
     .with_context(|| format!("no OTLP data point for {name} with {key}={value}"))
 }
 
-/// Attack-detection log record for a request from `client_ip`.
+/// Attack-detection log record (event `zeta.attack_detected`) for a request from `client_ip`.
 pub async fn wait_for_attack_log(client_ip: &str) -> Result<LogRecord> {
-    wait_for_log(&format!("attackDetection.clientIP={client_ip}"), |r| {
-        body_text(r).is_some_and(|b| b.starts_with("possible attack detected"))
-            && attr(&r.attributes, "attackDetection.clientIP") == Some(client_ip)
-    })
+    wait_for_log(
+        &format!("zeta.attack_detected, attackDetection.clientIP={client_ip}"),
+        |r| {
+            r.event_name == "zeta.attack_detected"
+                && body_text(r).is_some_and(|b| b.starts_with("possible attack detected"))
+                && attr(&r.attributes, "attackDetection.clientIP") == Some(client_ip)
+        },
+    )
     .await
 }

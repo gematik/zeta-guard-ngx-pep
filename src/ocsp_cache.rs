@@ -68,7 +68,7 @@ impl OcspCache {
         });
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "debug", skip(self))]
     pub async fn get_ocsp(&self) -> Option<Vec<u8>> {
         // OCSP stapling disabled
         #[allow(clippy::question_mark)]
@@ -113,7 +113,7 @@ impl OcspCache {
         cached.data.clone()
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "debug", skip(self))]
     async fn refresh_ocsp(&self, now: Duration) -> anyhow::Result<CachedOcspResponse> {
         let client = CLIENT.get().expect("client");
         let method = Method::POST;

@@ -36,6 +36,26 @@ build (which always runs in Linux) will fail:
 git config core.autocrlf input
 ```
 
+# code style
+
+Code should be formatted with `rustfmt --edition 2024` before committed, and trivial
+`cargo check` and `cargo clippy` suggestions applied.
+Your editor might provide that capability, or a script like this could be used before
+committing:
+
+```sh
+#!/usr/bin/env bash
+
+cargo fix --workspace --all-targets --allow-dirty
+cargo clippy --workspace --all-targets --fix --allow-dirty
+git ls-files | grep '\.rs$' | xargs -r rustfmt --edition 2024
+```
+
+You should re-run the testsuite afterwards (`cargo nextest run --workspace`), because
+the auto-fixes sometimes miss.
+When this changes files otherwise untouched by your branch (the base branch already had
+issues), please reformat/fix it in a separate commit ("formatting"), to help the
+reviewer tell your changes apart.
 
 # environment
 
@@ -198,7 +218,7 @@ ZETA environment, so they don't work in an environment that blocks either.
 
 The test nginx exports its telemetry (OTLP) to an in-process receiver
 (`tests/common/otlp.rs`), so tests can assert on the exported logs and metrics, see
-`impossible_travel_exported_via_otlp`.
+`impossible_travel_exported_via_otlp_only`.
 
 For easier usage of the `purl` tool, these can also be defined:
 
@@ -459,6 +479,12 @@ controller:
   enableSnippets: true
 ```
 
+
+## Security events
+
+Attack detection and other security events are OpenTelemetry log records with an event name
+(e.g. `zeta.attack_detected`), exported to the telemetry gateway only, never to the console.
+Their format is documented in [docs/security-events.md](docs/security-events.md).
 
 ## License
 

@@ -220,6 +220,14 @@ fn internalize_jwks_uri(jwks_uri: &str, issuer: &str, fetch_base: &str) -> Optio
     Some(format!("{fetch_base}{rest}"))
 }
 
+/// Whether `uri` sits under `base` on a path-segment boundary, so that
+/// `…/realms/zeta` does not claim `…/realms/zeta-other/…`.
+fn is_under(uri: &str, base: &str) -> bool {
+    let base = base.trim_end_matches('/');
+    uri.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 #[cfg_attr(test, allow(unused))]
 mod prod {
     use std::collections::HashMap;
@@ -441,7 +449,7 @@ mod prod {
 
         /// Wrapper around [`Self::fetch_pdp_inner`] that drops the cached data on refresh failure
         /// after a grace period (see [`HttpCacheMeta::trustworthy`]).
-        #[instrument(skip(self))]
+        #[instrument(level = "debug", skip(self))]
         async fn refresh_pdp(
             &self,
             force: bool,
@@ -483,7 +491,7 @@ mod prod {
 
         /// Wrapper around [`Self::fetch_popp_inner`] that drops the cached data on refresh failure
         /// after a grace period (see [`HttpCacheMeta::trustworthy`]).
-        #[instrument(skip(self))]
+        #[instrument(level = "debug", skip(self))]
         async fn refresh_popp(
             &self,
             force: bool,
@@ -626,12 +634,16 @@ mod prod {
                     .unwrap_or_default()
             };
 
+            // The public issuer's origin is meant for the IdP behind the internal
+            // base only. A jwks_uri outside the issuer is fetched as advertised
+            // (see above) and must not receive Host/X-Forwarded-* for another host.
+            let jwks_origin = origin.filter(|_| super::is_under(&jwks_uri, fetch_base));
             let (status, headers, body) = conditional_get(
                 client,
                 &jwks_uri,
                 &old_meta,
                 forwarded_for,
-                origin,
+                jwks_origin,
                 self.max_lifetime,
             )
             .await?;
@@ -866,7 +878,7 @@ mod prod {
             self.refresh_pdp(false, None).await
         }
 
-        #[instrument(skip(self))]
+        #[instrument(level = "debug", skip(self))]
         async fn get_jwk_pdp(&self, kid: String, client_ip: Option<String>) -> anyhow::Result<Jwk> {
             let mut jwk = self.pdp_jwks.get_key(&kid).await;
             if jwk.is_none() {
@@ -885,7 +897,7 @@ mod prod {
             self.refresh_popp(false, None).await
         }
 
-        #[instrument(skip(self))]
+        #[instrument(level = "debug", skip(self))]
         async fn get_jwk_popp(
             &self,
             kid: String,
@@ -1461,6 +1473,28 @@ mod tests {
             internalize_jwks_uri("https://elsewhere.example/certs", PUB, INT),
             None
         );
+    }
+
+    // --- is_under (gates the forwarded origin on the JWKS fetch) ---
+
+    #[test]
+    fn rewritten_jwks_uri_is_under_internal_base() {
+        let uri = internalize_jwks_uri(&format!("{PUB}{CERTS}"), PUB, INT).expect("rewritten");
+        assert!(is_under(&uri, INT));
+        assert!(is_under(&uri, &format!("{INT}/")));
+    }
+
+    #[test]
+    fn foreign_jwks_uri_is_not_under_internal_base() {
+        assert!(!is_under("https://cdn.example/certs", INT));
+        // advertised public URI, not rewritten
+        assert!(!is_under(&format!("{PUB}{CERTS}"), INT));
+    }
+
+    #[test]
+    fn is_under_respects_path_segment_boundary() {
+        assert!(!is_under(&format!("{INT}-other{CERTS}"), INT));
+        assert!(is_under(INT, INT));
     }
 
     // --- ForwardedOrigin ---

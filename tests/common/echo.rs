@@ -53,7 +53,14 @@ pub struct Echo {
 fn echo_response(req: &Request<hyper::body::Incoming>) -> Result<Echo> {
     let mut headers = HashMap::new();
     for (h, v) in req.headers() {
-        headers.insert(h.to_string(), v.to_str()?.to_string());
+        // repeated headers are joined (RFC 9110 5.3), so tests see every value
+        headers
+            .entry(h.to_string())
+            .and_modify(|joined: &mut String| {
+                joined.push_str(", ");
+                joined.push_str(v.to_str().unwrap_or_default());
+            })
+            .or_insert(v.to_str()?.to_string());
     }
     Ok(Echo {
         method: req.method().to_string(),
@@ -148,10 +155,15 @@ async fn echo_service(
             *response.status_mut() = StatusCode::OK;
             Ok(response)
         }
-        (&Method::GET, "/") => {
+        // POST too, to see the framing headers of a request that carries a body
+        (&Method::GET | &Method::POST, "/") => {
             let response = echo_response(&req)?;
             let response = serde_json::to_string_pretty(&response)?;
             Ok(Response::new(full(response)))
+        }
+        (&Method::POST, "/body") => {
+            let body = req.body_mut().collect().await?.to_bytes();
+            Ok(Response::new(full(body)))
         }
         (&Method::GET, "/301") => {
             let mut redirect = Response::new(empty());

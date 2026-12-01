@@ -73,6 +73,7 @@ mod request_ops;
 mod response;
 #[cfg_attr(test, allow(unused))]
 pub mod revocation;
+mod security_event;
 mod session_cache;
 mod user_role;
 mod zeta_cause;

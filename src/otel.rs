@@ -61,6 +61,7 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::request_ops::RequestOps;
+use crate::security_event::is_security_event;
 
 static PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
 static LOGGER_PROVIDER: OnceLock<SdkLoggerProvider> = OnceLock::new();
@@ -186,6 +187,18 @@ macro_rules! request_span {
 }
 pub(crate) use request_span;
 
+/// `url` without userinfo, path, query and fragment, for spans of requests whose target is
+/// client-chosen.
+pub(crate) fn origin_only(url: &reqwest::Url) -> String {
+    let mut url = url.clone();
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_path("");
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
+}
+
 /// Wrap an outbound `reqwest::RequestBuilder` in a CLIENT span: creates the
 /// span (parented at the current span), injects its context as a W3C
 /// `traceparent` header, and returns `(builder, span)`. Hand both to
@@ -208,7 +221,15 @@ pub(crate) use request_span;
 /// `const`/`static` won't do. That rules out the opentelemetry-semantic-
 /// conventions constants here; for consistency we don't use that crate at all.
 macro_rules! traced_outbound {
-    ( $client:expr, $method:expr, $url:expr, $name:literal ) => {{
+    ( $client:expr, $method:expr, $url:expr, $name:literal ) => {
+        $crate::otel::traced_outbound!(@span $client, $method, $url, $name, $url.to_string())
+    };
+    // Path and query come from the client (decrypted ASL inner request) and may carry
+    // identifiers (A_27260), so `url.full` is reduced to scheme, host and port.
+    ( $client:expr, $method:expr, $url:expr, $name:literal, redact_path ) => {
+        $crate::otel::traced_outbound!(@span $client, $method, $url, $name, $crate::otel::origin_only(&$url))
+    };
+    ( @span $client:expr, $method:expr, $url:expr, $name:literal, $url_full:expr ) => {{
         use ::tracing::field::Empty;
 
         let builder = $client.request($method.clone(), $url.clone());
@@ -218,7 +239,7 @@ macro_rules! traced_outbound {
             http.request.method = $method.to_string(),
             server.address = $url.host_str().unwrap().to_string(),
             server.port = Empty,
-            url.full = $url.to_string(),
+            url.full = $url_full,
             http.response.status_code = Empty,
             http.response.body.size = Empty,
             error.type = Empty,
@@ -278,12 +299,22 @@ pub async fn traced_request(
             // Same event shape as `#[instrument(err)]`: the `error` field carries
             // the text and the message body is empty, so the collector's
             // `transform/error_body` (body ← attributes["error"]) fills it in.
-            tracing::error!(error = %err);
+            tracing::error!(error = %error_without_target(err));
         }
         result
     }
     .instrument(span)
     .await
+}
+
+/// Display text of `err` with the request URL reduced to its origin: reqwest embeds the full URL
+/// ("error sending request for url (…)"), which for an ASL inner request carries the client's
+/// path and query (A_27260). The span's `url.full` holds whatever the caller chose to expose.
+pub(crate) fn error_without_target(err: &reqwest::Error) -> String {
+    match err.url() {
+        Some(url) => err.to_string().replace(url.as_str(), &origin_only(url)),
+        None => err.to_string(),
+    }
 }
 
 /// Low-cardinality `error.type` value (OTel semconv) for a failed outbound
@@ -506,6 +537,19 @@ impl FieldsThenMessage {
     }
 }
 
+/// Console (stdout) log layer in `PepStdoutFormat`. Security events are left out: they are
+/// exported to the telemetry gateway only (see `docs/security-events.md`).
+fn console_layer<S, W>(writer: W) -> impl Layer<S>
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt::layer()
+        .with_writer(writer)
+        .event_format(PepStdoutFormat)
+        .with_filter(filter_fn(|meta| !is_security_event(meta)))
+}
+
 /// Per-worker exit: flush in-flight spans and log records, tear down the OTLP
 /// exporters. Both providers' `shutdown` are sync with built-in 5s timeouts
 /// that propagate to their respective `BatchProcessor`s, so worst case this
@@ -556,11 +600,7 @@ pub fn install() {
     if env::var("OTEL_EXPORTER_OTLP_ENDPOINT").is_err() {
         let _ = tracing_subscriber::registry()
             .with(log_filter)
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .with_writer(std::io::stdout)
-                    .event_format(PepStdoutFormat),
-            )
+            .with(console_layer(std::io::stdout))
             .try_init();
         return;
     };
@@ -634,7 +674,7 @@ pub fn install() {
             // logs bridge, each one triggers another emit → another
             // diagnostic → unbounded recursion → stack overflow. Filter the
             // SDK's targets out of the OTEL layers; they still reach stdout
-            // via the fmt layer. Same treatment for the gRPC export stack
+            // via the console layer. Same treatment for the gRPC export stack
             // (tonic/hyper/h2): its events during export would otherwise
             // generate telemetry-about-telemetry.
             let telemetry_loop_guard = |meta: &tracing::Metadata<'_>| {
@@ -647,8 +687,8 @@ pub fn install() {
             // Both OTEL layers are innermost (first `.with()`s). The traces
             // layer's `S` must be `Registry`; the logs bridge can wrap anything.
             // The filter+fmt above gate both.
-            let trace_filter = EnvFilter::try_from_env("RUST_TRACE")
-                .unwrap_or(EnvFilter::new("info,ngx_pep=debug"));
+            let trace_filter =
+                EnvFilter::try_from_env("RUST_TRACE").unwrap_or(EnvFilter::new("info"));
             let _ = tracing_subscriber::registry()
                 .with(
                     trace_layer
@@ -660,12 +700,7 @@ pub fn install() {
                         .with_filter(filter_fn(telemetry_loop_guard))
                         .with_filter(log_filter.clone()),
                 )
-                .with(
-                    tracing_subscriber::fmt::layer()
-                        .with_writer(std::io::stdout)
-                        .event_format(PepStdoutFormat)
-                        .with_filter(log_filter),
-                )
+                .with(console_layer(std::io::stdout).with_filter(log_filter))
                 .try_init();
             tracing::info!(endpoint = ?env::var("OTEL_EXPORTER_OTLP_ENDPOINT"), "OTLP exporters installed");
         }
@@ -674,15 +709,85 @@ pub fn install() {
             // otherwise all subsequent tracing events vanish.
             let _ = tracing_subscriber::registry()
                 .with(log_filter)
-                .with(
-                    tracing_subscriber::fmt::layer()
-                        .with_writer(std::io::stdout)
-                        .event_format(PepStdoutFormat),
-                )
+                .with(console_layer(std::io::stdout))
                 .try_init();
 
             tracing::error!(error = %err, endpoint = ?env::var("OTEL_EXPORTER_OTLP_ENDPOINT"), "OTLP exporter init failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod error_without_target_tests {
+    use super::error_without_target;
+
+    #[tokio::test]
+    async fn connect_error_does_not_name_path_or_query() {
+        let err = reqwest::Client::new()
+            .get("http://127.0.0.1:1/push/v1/channels/secret-path?user=secret-query")
+            .send()
+            .await
+            .unwrap_err();
+        // reqwest names the full URL itself — this is what the redaction is for
+        assert!(err.to_string().contains("secret-path"), "{err}");
+
+        let text = error_without_target(&err);
+        assert!(
+            !text.contains("secret-path") && !text.contains("secret-query"),
+            "{text}"
+        );
+        assert!(text.contains("127.0.0.1:1"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod origin_only_tests {
+    use super::origin_only;
+    use reqwest::Url;
+
+    fn origin(url: &str) -> String {
+        origin_only(&Url::parse(url).unwrap())
+    }
+
+    #[test]
+    fn drops_path_query_and_fragment() {
+        assert_eq!(
+            origin("http://127.0.0.1:8003/push/v1/channels/abc?user=x#frag"),
+            "http://127.0.0.1:8003/"
+        );
+    }
+
+    #[test]
+    fn keeps_scheme_host_and_port() {
+        assert_eq!(
+            origin("https://pep.example:8443/a"),
+            "https://pep.example:8443/"
+        );
+        assert_eq!(origin("http://[::1]:8080/a?b=c"), "http://[::1]:8080/");
+    }
+
+    #[test]
+    fn default_port_stays_implicit() {
+        assert_eq!(origin("http://127.0.0.1:80/a"), "http://127.0.0.1/");
+    }
+
+    #[test]
+    fn drops_userinfo() {
+        assert_eq!(
+            origin("http://user:secret@127.0.0.1:8003/a"),
+            "http://127.0.0.1:8003/"
+        );
+    }
+
+    #[test]
+    fn origin_without_path_is_unchanged() {
+        assert_eq!(origin("http://127.0.0.1:8003"), "http://127.0.0.1:8003/");
+    }
+
+    #[test]
+    fn encoded_path_and_dot_segments_do_not_leak() {
+        let out = origin("http://127.0.0.1:8003/%73ecret/../x;y=z");
+        assert!(!out.contains("secret") && !out.contains("x;y"), "{out}");
     }
 }
 
@@ -751,6 +856,60 @@ mod stdout_fmt_tests {
         assert!(
             line.ends_with("JWKS refreshed"),
             "message not last/clean: {line}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod console_layer_tests {
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use super::console_layer;
+    use crate::security_event::ATTACK_DETECTED;
+
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Buffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn security_events_are_not_written_to_the_console() {
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::registry().with(console_layer(move || writer.clone()));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let _span = tracing::info_span!("request").entered();
+            tracing::error!(
+                name: ATTACK_DETECTED,
+                {
+                    attackDetection.capecId = 115,
+                    attackDetection.clientIP = "198.51.100.9",
+                    user.roles = "Unbekannt",
+                },
+                "possible attack detected: AccessToken"
+            );
+            tracing::error!(error = "boom", "ordinary error");
+        });
+
+        let out = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(!out.contains("possible attack detected"), "{out}");
+        assert!(!out.contains("198.51.100.9"), "{out}");
+        assert!(
+            out.contains("request: error=\"boom\" ordinary error"),
+            "{out}"
         );
     }
 }

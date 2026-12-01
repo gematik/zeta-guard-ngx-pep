@@ -50,7 +50,10 @@ http \{
     scgi_temp_path {temp_prefix}scgi_temp;
     uwsgi_temp_path {temp_prefix}uwsgi_temp;
 
-    access_log {access_log};
+    ## applies to /ASL and to the inner request's location, see asl_large_body
+    client_max_body_size 8m;
+
+    access_log {access_log} if=$log_access;
 
     ### Global Config
 
@@ -184,6 +187,14 @@ http \{
         location = /host \{
           default_type text/plain;
           return 200 "$http_host";
+        }
+
+        ## Shows the ASL marker header as nginx received it, see
+        ## asl_inner_marker_header_is_pep_controlled. Multiple values are joined with ", ".
+        location = /marker \{
+          pep off;
+          default_type text/plain;
+          return 200 "$http_zeta_asl_inner";
         }
 
         ## see tests/common/echo.rs

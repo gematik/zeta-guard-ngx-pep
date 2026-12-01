@@ -396,7 +396,7 @@ impl ShmSessionCache {
 
     /// Drop expired handshakes and sessions. The scan only holds the read lock; removal
     /// happens in small chunks so the write lock is never held for long.
-    #[instrument(skip(self))]
+    #[instrument(level = "debug", skip(self))]
     fn cleanup_expired(&'static self) {
         let expired = {
             let map = self.shared.map.read();
@@ -451,7 +451,7 @@ impl ShmSessionCache {
         Ok(())
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "debug", skip(self))]
     pub async fn continue_session(&'static self, cid: &str) -> ZetaAslResult<SessionState> {
         self.maybe_cleanup_expired_sessions();
         let key =

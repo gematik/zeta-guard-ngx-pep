@@ -469,13 +469,10 @@ async fn zeta_cause_proxy_intercepted(
     // The upstream header itself must not be propagated.
     assert!(resp.headers().get("zeta-cause").is_none());
 
-    // Proxy errors also originate in the PEP — the header must be present.
+    // A_29851: a PEP error with a status other than 401/403 must not carry the header.
     assert!(
-        resp.headers()
-            .get("zeta-error-origin")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v == "pep"),
-        "pep-originated proxy error must carry zeta-error-origin: pep"
+        resp.headers().get("zeta-error-origin").is_none(),
+        "proxy error (500) must not carry zeta-error-origin"
     );
 
     // Read the body once, verify it does not leak the upstream body and is the Proxy JSON error.
@@ -641,6 +638,45 @@ async fn asl(#[future(awt)] context: &TestContext, #[future(awt)] nginx: NginxLe
 
     assert!(response.is_err_and(|e| e.to_string() == "inner status: 401 Unauthorized"));
 
+    Ok(())
+}
+
+/// Request and response bodies above nginx's 1m default pass the ASL channel when
+/// client_max_body_size allows it, see ../misc/nginx.conf.tpl.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn asl_large_body(
+    #[future(awt)] context: &TestContext,
+    #[future(awt)] nginx: NginxLease,
+) -> Result<()> {
+    let echo_server = nginx.start_echo_server().await;
+    nginx.wait_ready().await?;
+
+    let target = nginx.url().await?;
+    let tokens = context.tokens().await?;
+
+    let mut asl_session = asl_handshake(&tokens, target.clone()).await?;
+
+    // /echo/body returns the request body
+    let echo_url = target.join("echo/body")?;
+    let body: Vec<u8> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let mut inner =
+        encode_valid_http_request(&tokens, Method::POST, echo_url.as_str().parse()?, None)?;
+    inner.extend_from_slice(&body);
+
+    let response =
+        valid_asl_request(&tokens, &mut asl_session, target.clone(), &inner, None).await?;
+
+    match response {
+        AslResponse::Body(echoed) => {
+            assert_eq!(echoed.len(), body.len());
+            assert!(echoed == body, "echoed body differs");
+        }
+        response => bail!("unexpected: {response:?}"),
+    }
+
+    echo_server.abort();
+    let _ = echo_server.await;
     Ok(())
 }
 
@@ -894,6 +930,414 @@ async fn asl_forward_header(
         response => bail!("unexpected: {response:?}"),
     };
 
+    Ok(())
+}
+
+/// A_27260: the decrypted inner request's path and query must not leave the session — neither in
+/// the `inner_request` CLIENT span exported over OTLP nor in the access log.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn asl_inner_target_not_in_telemetry(
+    #[future(awt)] context: &TestContext,
+    #[future(awt)] nginx: NginxLease,
+) -> Result<()> {
+    let echo_server = nginx.start_echo_server().await;
+    nginx.wait_ready().await?;
+
+    let target = nginx.url().await?;
+    let token_dispenser = context.token_dispenser().await?;
+    let tokens = token_dispenser.tokens().await?;
+    let mut asl_session = asl_handshake(&tokens, target.clone()).await?;
+
+    // the echo server only serves /echo/, so the secret goes into the query
+    let secret = "secret-query-8d3b";
+    let htu = target.join("echo/")?;
+    let mut inner_url = htu.clone();
+    inner_url.set_query(Some(&format!("user={secret}")));
+    let inner = encode_http_request(
+        &tokens.access_token,
+        &tokens.valid_dpop_proof("GET", htu.as_str())?,
+        Method::GET,
+        inner_url.as_str().parse()?,
+        None,
+    )?;
+    let response =
+        valid_asl_request(&tokens, &mut asl_session, target.clone(), &inner, None).await?;
+    assert!(matches!(response, AslResponse::Body(_)), "{response:?}");
+    drop(echo_server);
+
+    let span = common::otlp::wait_for_span("inner_request").await?;
+    let url_full = common::otlp::attr(&span.attributes, "url.full").context("url.full")?;
+    assert_eq!(url_full.matches('/').count(), 3, "origin only: {url_full}");
+    assert!(url_full.ends_with('/'), "origin only: {url_full}");
+
+    // the access log gets the outer /ASL request, but not the loopback hop
+    assert!(
+        access_log_contains("\"POST /ASL")?,
+        "outer /ASL request missing from access log"
+    );
+    assert!(!access_log_contains(secret)?, "{secret} in access log");
+    assert!(
+        !common::otlp::span_attribute_values()
+            .iter()
+            .any(|v| v.contains(secret)),
+        "{secret} in an exported span"
+    );
+    Ok(())
+}
+
+/// The marker header the PEP sets on the decrypted loopback request. A client must not be able
+/// to smuggle its own into the inner request: nginx receives exactly the PEP's `1`. Proxied
+/// upstreams never see it (`proxy_headers.conf`).
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn asl_inner_marker_header_is_pep_controlled(
+    #[future(awt)] context: &TestContext,
+    #[future(awt)] nginx: NginxLease,
+) -> Result<()> {
+    let echo_server = nginx.start_echo_server().await;
+    nginx.wait_ready().await?;
+
+    let target = nginx.url().await?;
+    let token_dispenser = context.token_dispenser().await?;
+    let tokens = token_dispenser.tokens().await?;
+    let mut asl_session = asl_handshake(&tokens, target.clone()).await?;
+
+    let inner_for = |url: &Url| -> Result<Vec<u8>> {
+        let mut inner_headers = HashMap::new();
+        inner_headers.insert("zeta-asl-inner", "0".to_string());
+        inner_headers.insert("Zeta-Asl-Inner", "evil".to_string());
+        encode_http_request(
+            &tokens.access_token,
+            &tokens.valid_dpop_proof("GET", url.as_str())?,
+            Method::GET,
+            url.as_str().parse()?,
+            Some(inner_headers),
+        )
+    };
+
+    // what nginx itself received: the PEP's value only
+    let marker_url = target.join("marker")?;
+    let inner = inner_for(&marker_url)?;
+    let response =
+        valid_asl_request(&tokens, &mut asl_session, target.clone(), &inner, None).await?;
+    match response {
+        AslResponse::Body(body) => assert_eq!(
+            String::from_utf8(body.to_vec())?,
+            "1",
+            "client-supplied marker values must not reach nginx"
+        ),
+        response => bail!("unexpected: {response:?}"),
+    };
+
+    // what a proxied upstream receives: no marker at all
+    let echo_url = target.join("echo/")?;
+    let inner = inner_for(&echo_url)?;
+    let response =
+        valid_asl_request(&tokens, &mut asl_session, target.clone(), &inner, None).await?;
+    drop(echo_server);
+    match response {
+        AslResponse::Body(body) => {
+            let echo: Echo = serde_json::from_slice(&body)?;
+            assert!(
+                !echo.headers.contains_key("zeta-asl-inner"),
+                "marker reached the upstream: {:?}",
+                echo.headers
+            );
+        }
+        response => bail!("unexpected: {response:?}"),
+    };
+    Ok(())
+}
+
+/// CWE-444: `/CertData.*` answers before its body is read. Left
+/// undiscarded, nginx reads that body as the head of the next request on the same connection —
+/// HTTP request smuggling (RFC 9112 §9.3). This sends a `/CertData.x` request whose body is
+/// itself a complete, well-formed second request, immediately followed by a third request the
+/// test sends itself, all on one raw connection: unfixed, nginx answers all three (the smuggled
+/// one included); fixed, the body is discarded and only the test's own two requests are
+/// answered.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn cert_data_body_is_discarded_not_smuggled(#[future(awt)] nginx: NginxLease) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    nginx.wait_ready().await?;
+    let target = nginx.url().await?;
+    let addr = format!(
+        "{}:{}",
+        target.host_str().context("host")?,
+        target.port().context("port")?
+    );
+
+    let mut stream = TcpStream::connect(&addr).await?;
+
+    // Request 1: /CertData.x, wrong key version, answered 404 without reading its body. The
+    // body is itself a full, well-formed request for a location that doesn't exist — if left on
+    // the connection, that is exactly what nginx reads as the next request.
+    let smuggled = b"GET /smuggled-by-the-test HTTP/1.1\r\nHost: x\r\n\r\n";
+    let req1 = format!(
+        "GET /CertData.x HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        smuggled.len()
+    );
+    stream.write_all(req1.as_bytes()).await?;
+    stream.write_all(smuggled).await?;
+
+    // Request 2: the next request this test actually sends on the connection.
+    let req2 = format!("GET /marker HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req2.as_bytes()).await?;
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let raw = String::from_utf8_lossy(&raw);
+
+    // Request 1's 404 comes first either way. If the body was smuggled as a pipelined request,
+    // its answer (to /smuggled-by-the-test, on whatever location matches that path) lands as the
+    // *second* response, ahead of the real request 2 — and, depending on how that unplanned
+    // request is handled, nginx may close the connection before request 2 is even answered. So
+    // the one assertion that distinguishes the two cases either way: the second response must be
+    // request 2's own 200 for /marker, not whatever the smuggled request got answered with.
+    let responses: Vec<&str> = raw.split("HTTP/1.1 ").skip(1).collect();
+    assert!(
+        responses.len() >= 2,
+        "expected at least 2 responses: {raw:?}"
+    );
+    assert!(
+        responses[0].starts_with("404"),
+        "request 1 (/CertData.x, wrong key version): {raw:?}"
+    );
+    assert!(
+        responses[1].starts_with("200"),
+        "request 2 (/marker) was not answered as its own request — the body was smuggled as a \
+         pipelined request instead of discarded: {raw:?}"
+    );
+    Ok(())
+}
+
+/// CWE-444: the relay used to copy an inner request's `Content-Length`
+/// although it sends only the body that follows the inner head. An inner request that announces
+/// a body and carries none went out with a length and no body. nginx answers a missing file under
+/// /doc/ itself and then discards the announced number of bytes from whatever arrives next on
+/// that pooled connection — the next inner request, which is then not answered at all (and in
+/// the attack, the attacker's own bytes in it are read as requests).
+///
+/// Each round sends such an inner request (answered 404 by nginx), then an ordinary one. The
+/// second must be answered at once; unfixed, nginx waits for the announced bytes (up to
+/// `lingering_timeout`, 5 s), which the 3 s timeout here catches. Several rounds, because the two
+/// requests have to meet on the same pooled connection of the same nginx worker.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn asl_inner_content_length_without_body_is_not_smuggled(
+    #[future(awt)] context: &TestContext,
+    #[future(awt)] nginx: NginxLease,
+) -> Result<()> {
+    nginx.wait_ready().await?;
+
+    let target = nginx.url().await?;
+    let token_dispenser = context.token_dispenser().await?;
+    let tokens = token_dispenser.tokens().await?;
+    let mut asl_session = asl_handshake(&tokens, target.clone()).await?;
+
+    // announces 4096 bytes of body and sends none
+    let doc_url = target.join("doc/none")?;
+    let mut announce = HashMap::new();
+    announce.insert("content-length", "4096".to_string());
+    let planted = encode_http_request(
+        &tokens.access_token,
+        &tokens.valid_dpop_proof("GET", doc_url.as_str())?,
+        Method::GET,
+        doc_url.as_str().parse()?,
+        Some(announce),
+    )?;
+
+    let ready_url = target.join("ready/")?;
+    let ordinary = encode_http_request(
+        &tokens.access_token,
+        &tokens.valid_dpop_proof("GET", ready_url.as_str())?,
+        Method::GET,
+        ready_url.as_str().parse()?,
+        None,
+    )?;
+
+    for round in 0..12 {
+        // nginx's own 404 for the missing file: the helper reports a non-2xx inner status as Err
+        let err = valid_asl_request(&tokens, &mut asl_session, target.clone(), &planted, None)
+            .await
+            .expect_err("a missing file under /doc/ must be answered 404");
+        assert!(
+            err.to_string().contains("inner status: 404"),
+            "round {round}: {err:#}"
+        );
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(3),
+            valid_asl_request(&tokens, &mut asl_session, target.clone(), &ordinary, None),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "round {round}: the next inner request was not answered — the announced \
+                 Content-Length swallowed it on the pooled connection"
+            )
+        })??;
+        assert!(
+            matches!(response, AslResponse::Body(_)),
+            "round {round}: {response:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The relay frames the loopback request from the body it sends instead of copying the inner
+/// request's `Content-Length`: an inner request that does carry a body
+/// must still arrive with exactly that body's length, whether the client stated it or not.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn asl_inner_request_with_body_arrives_with_its_length(
+    #[future(awt)] context: &TestContext,
+    #[future(awt)] nginx: NginxLease,
+) -> Result<()> {
+    let echo_server = nginx.start_echo_server().await;
+    nginx.wait_ready().await?;
+
+    let target = nginx.url().await?;
+    let token_dispenser = context.token_dispenser().await?;
+    let tokens = token_dispenser.tokens().await?;
+    let mut asl_session = asl_handshake(&tokens, target.clone()).await?;
+
+    let echo_url = target.join("echo/")?;
+    let payload = b"hello, relay";
+
+    // the client states the length, or leaves it out: nginx must see the real one either way
+    for stated in [Some(payload.len().to_string()), None] {
+        let headers = stated
+            .clone()
+            .map(|len| HashMap::from([("content-length", len)]));
+        let mut inner = encode_http_request(
+            &tokens.access_token,
+            &tokens.valid_dpop_proof("POST", echo_url.as_str())?,
+            Method::POST,
+            echo_url.as_str().parse()?,
+            headers,
+        )?;
+        inner.extend_from_slice(payload);
+
+        let response =
+            valid_asl_request(&tokens, &mut asl_session, target.clone(), &inner, None).await?;
+        let AslResponse::Body(body) = response else {
+            bail!("unexpected: {response:?}");
+        };
+        let echo: Echo = serde_json::from_slice(&body)?;
+        assert_eq!(echo.method, "POST");
+        assert_eq!(
+            echo.headers.get("content-length").map(String::as_str),
+            Some(payload.len().to_string().as_str()),
+            "client stated {stated:?}: {:?}",
+            echo.headers
+        );
+        assert!(
+            !echo.headers.contains_key("transfer-encoding"),
+            "{:?}",
+            echo.headers
+        );
+    }
+    drop(echo_server);
+    Ok(())
+}
+
+/// Access-log line of `GET /doc/<name>` (a 404 here). The shared test log also holds the error
+/// log, whose `request: "GET ..."` suffix must not count as an access-log hit.
+fn doc_access_line(name: &str) -> String {
+    format!("GET /doc/{name} HTTP/1.1\" 404")
+}
+
+/// Waits until the shared access log contains `needle`.
+async fn wait_for_access_log(needle: &str) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if std::fs::read_to_string("./prefix/test.log").is_ok_and(|log| log.contains(needle)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("{needle} not in access log"))
+}
+
+fn access_log_contains(needle: &str) -> Result<bool> {
+    Ok(std::fs::read_to_string("./prefix/test.log")?.contains(needle))
+}
+
+/// Access-log filter for the ASL loopback hop: only a request from 127.0.0.1 that carries the
+/// marker is dropped from the log; plain requests are logged, marked or not.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn access_log_drops_only_marked_loopback_requests(
+    #[future(awt)] nginx: NginxLease,
+) -> Result<()> {
+    nginx.wait_ready().await?;
+    let base = nginx.url().await?;
+    let client = reqwest::Client::new();
+    let get = |path: &str, marked: bool| {
+        let mut req = client.get(base.join(path).expect("url"));
+        if marked {
+            req = req.header("zeta-asl-inner", "1");
+        }
+        req.send()
+    };
+
+    // marked first, plain second: the plain line proves the log was written up to here
+    get("doc/log-marked-loopback", true).await?;
+    get("doc/log-plain-loopback", false).await?;
+    wait_for_access_log(&doc_access_line("log-plain-loopback")).await?;
+    assert!(
+        !access_log_contains(&doc_access_line("log-marked-loopback"))?,
+        "marked loopback request was logged"
+    );
+
+    // a different marker value is not the PEP's marker
+    get("doc/log-other-marker", false).await?;
+    client
+        .get(base.join("doc/log-wrong-value")?)
+        .header("zeta-asl-inner", "0")
+        .send()
+        .await?;
+    wait_for_access_log(&doc_access_line("log-other-marker")).await?;
+    wait_for_access_log(&doc_access_line("log-wrong-value")).await?;
+    Ok(())
+}
+
+/// A client from outside cannot silence its own access-log line by sending the marker: the
+/// filter also requires the peer to be 127.0.0.1. Needs a non-loopback local address.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn access_log_keeps_marked_request_from_non_loopback_peer(
+    #[future(awt)] nginx: NginxLease,
+) -> Result<()> {
+    nginx.wait_ready().await?;
+    // address of the default route; connect() on UDP sends nothing
+    let local_ip = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| s.connect("192.0.2.1:9").map(|()| s))
+        .and_then(|s| s.local_addr())
+        .map(|a| a.ip());
+    let Ok(local_ip) = local_ip.map_err(|err| eprintln!("no non-loopback address: {err}")) else {
+        return Ok(());
+    };
+    if local_ip.is_loopback() {
+        eprintln!("skipping: no non-loopback address");
+        return Ok(());
+    }
+
+    let port = nginx.url().await?.port().context("port")?;
+    let response = reqwest::Client::new()
+        .get(format!("http://{local_ip}:{port}/doc/log-marked-external"))
+        .header("zeta-asl-inner", "1")
+        .send()
+        .await?;
+    assert!(response.status().as_u16() > 0);
+    wait_for_access_log(&doc_access_line("log-marked-external")).await?;
     Ok(())
 }
 
@@ -1502,6 +1946,24 @@ async fn asl_ocsp_stapling(
     Ok(())
 }
 
+/// A_29851: a 404 of the PEP itself (here nginx's own, for a missing file) carries no
+/// `zeta-error-origin`.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn error_origin_absent_on_pep_404(#[future(awt)] nginx: NginxLease) -> Result<()> {
+    nginx.wait_ready().await?;
+
+    let target = nginx.url().await?.join("doc/nonexistent")?;
+    let resp = SHARED_CLIENT.get(target).send().await?;
+
+    assert_eq!(resp.status().as_u16(), 404);
+    assert!(
+        resp.headers().get("zeta-error-origin").is_none(),
+        "PEP 404 must not carry zeta-error-origin"
+    );
+    Ok(())
+}
+
 /// Verify that nginx does not expose its version in the Server header on error responses.
 /// `server_tokens off` must be set in the http block.
 #[rstest]
@@ -1543,12 +2005,10 @@ async fn proxy_headers_enforcement(
     let resp = tokens.valid_get(&context.jar, target)?.send().await?;
 
     assert!(resp.status() == 500, "want 500, got {}", resp.status());
+    // A_29851: a PEP error with a status other than 401/403 must not carry the header.
     assert!(
-        resp.headers()
-            .get("zeta-error-origin")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v == "pep"),
-        "ProxyHeadersMissing error must carry zeta-error-origin: pep"
+        resp.headers().get("zeta-error-origin").is_none(),
+        "ProxyHeadersMissing error (500) must not carry zeta-error-origin"
     );
     let error: HttpZetaErrorResponse = resp.json().await?;
     assert!(
@@ -1606,11 +2066,17 @@ async fn asl_no_absolute_inner(
         match response {
             AslResponse::Error(err) => {
                 assert!(err.error_code == 101);
-                // "… is not in origin-form" or "… is not relative to …"
+                // "… is not in origin-form" or "… is not relative to …"; the target itself stays
+                // out of the message, which is logged too (A_27260)
                 assert!(
-                    err.error_message.starts_with(&format!(
-                        "bad request: error resolving request target: {inner_url} is not "
-                    )),
+                    err.error_message.starts_with(
+                        "bad request: error resolving request target: inner request target is not "
+                    ),
+                    "{}",
+                    err.error_message
+                );
+                assert!(
+                    !err.error_message.contains(inner_url.as_str()),
                     "{}",
                     err.error_message
                 );
@@ -1796,52 +2262,13 @@ async fn trigger_impossible_travel(
     Ok(())
 }
 
-/// A_25484-03: an impossible-travel rejection is logged with `attackDetection.type` and the
-/// `user.roles` the KPI is split by. Asserted on the nginx stdout log.
-async fn assert_impossible_travel_logged(
-    nginx: &NginxLease,
-    jar: &Jar,
-    tokens: &Tokens,
-    client_ip: &str,
-    user_roles: &str,
-) -> Result<()> {
-    trigger_impossible_travel(nginx, jar, tokens, client_ip).await?;
-
-    let line = common::attack_log_line(client_ip).await?;
-    assert!(
-        line.contains("attackDetection.type=\"impossible_travel\""),
-        "{line}"
-    );
-    assert!(
-        line.contains(&format!("user.roles=\"{user_roles}\"")),
-        "{line}"
-    );
-    Ok(())
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn impossible_travel_logged_with_user_roles(
-    #[future(awt)] context: &TestContext,
-    #[future(awt)] nginx: NginxLease,
-) -> Result<()> {
-    let tokens = context.tokens().await?;
-    assert_impossible_travel_logged(
-        &nginx,
-        &context.jar,
-        &tokens,
-        "198.51.100.1",
-        "Leistungserbringer",
-    )
-    .await
-}
-
 /// A_25484-03: what the PEP *exports* over OTLP (received by the in-process receiver in
 /// `common::otlp`): the attack log record carries `attackDetection.type` and `user.roles`, and the
-/// `zeta.impossible_travel_count` counter is split by `user.roles`.
+/// `zeta.impossible_travel_count` counter is split by `user.roles`. The attack log is exported
+/// only, it is not written to the console (nginx stdout).
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
-async fn impossible_travel_exported_via_otlp(
+async fn impossible_travel_exported_via_otlp_only(
     #[future(awt)] context: &TestContext,
     #[future(awt)] nginx: NginxLease,
 ) -> Result<()> {
@@ -1858,6 +2285,11 @@ async fn impossible_travel_exported_via_otlp(
         common::otlp::attr(&record.attributes, "user.roles"),
         Some("Leistungserbringer")
     );
+    // Written to stdout synchronously, before the batched OTLP export, so it would be there by now.
+    assert!(
+        !common::attack_log_on_console(client_ip)?,
+        "attack log for {client_ip} written to the console"
+    );
 
     let count = common::otlp::wait_for_counter(
         "zeta.impossible_travel_count",
@@ -1866,5 +2298,231 @@ async fn impossible_travel_exported_via_otlp(
     )
     .await?;
     assert!(count >= 1, "count {count}");
+    Ok(())
+}
+
+/// With the default `RUST_TRACE`, the exported trace keeps the request span but none of the
+/// debug-level spans below it, whose attributes are the captured function arguments (client IP,
+/// token subject, …).
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn debug_spans_not_exported_by_default(
+    #[future(awt)] context: &TestContext,
+    #[future(awt)] nginx: NginxLease,
+) -> Result<()> {
+    let client_ip = "198.51.100.4";
+    let tokens = context.tokens().await?;
+    trigger_impossible_travel(&nginx, &context.jar, &tokens, client_ip).await?;
+
+    // Spans are exported in the order they end, so once the request span has arrived, its
+    // descendants would have, too.
+    let request_span = common::otlp::wait_for_span_where("pep::request", |s| {
+        s.name == "pep::request"
+            && s.events.iter().any(|e| {
+                common::otlp::attr(&e.attributes, "attackDetection.clientIP") == Some(client_ip)
+            })
+    })
+    .await?;
+
+    let spans = common::otlp::spans();
+    let in_trace: Vec<_> = spans
+        .iter()
+        .filter(|s| s.trace_id == request_span.trace_id)
+        .collect();
+    for name in ["pep_handler", "verify_access_token", "verify_client_ip"] {
+        assert!(
+            !in_trace.iter().any(|s| s.name == name),
+            "debug span {name} exported"
+        );
+    }
+    for span in &in_trace {
+        assert!(
+            !format!("{:?}", span.attributes).contains(client_ip),
+            "{}: {:?}",
+            span.name,
+            span.attributes
+        );
+    }
+    Ok(())
+}
+
+/// The address a proof's `htu` is compared with comes from the forwarding headers and the request
+/// path. A `Forwarded` host carrying a path and `#:<port>` used to end that address at the `#`
+/// (the parser drops the fragment), so a proof issued for one path was accepted for a request to
+/// another: here a proof for `other.json` opens `empty.json`.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn dpop_htu_is_not_taken_from_a_forwarded_host_with_a_path(
+    #[future(awt)] context: &TestContext,
+    #[future(awt)] nginx: NginxLease,
+) -> Result<()> {
+    nginx.wait_ready().await?;
+
+    let base = nginx.url().await?;
+    let real = base.join("empty.json")?; // where the request is routed to
+    let other = base.join("other.json")?; // what the proof is issued for
+    let port = base.port().context("port")?;
+    let authority = format!("{}:{port}", base.host_str().context("host")?);
+
+    let tokens = context.tokens().await?;
+    // the token is bound to the client address the PEP is told about
+    let client = &tokens.access_token_data.claims.ip_address;
+
+    // control: with the plain forwarded host the proof does not fit the request. (Every request
+    // needs a proof of its own; the PEP remembers the `jti`s.)
+    let dpop = tokens.valid_dpop_proof("GET", other.as_str())?;
+    let resp = SHARED_CLIENT
+        .get(real.clone())
+        .bearer_auth(&tokens.access_token)
+        .header("dpop", &dpop)
+        .header(
+            "forwarded",
+            format!("for=\"{client}\";host=\"{authority}\";proto=http"),
+        )
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 401, "control: proof for another path");
+    let error: HttpZetaErrorResponse = resp.json().await?;
+    assert_eq!(error.error, "DPoP", "control: {error:?}");
+
+    // the host names the path of the proof and ends in `#:<port>`
+    let dpop = tokens.valid_dpop_proof("GET", other.as_str())?;
+    let resp = SHARED_CLIENT
+        .get(real.clone())
+        .bearer_auth(&tokens.access_token)
+        .header("dpop", &dpop)
+        .header(
+            "forwarded",
+            format!(
+                "for=\"{client}\";host=\"{authority}{}#:{port}\";proto=http",
+                other.path()
+            ),
+        )
+        .send()
+        .await?;
+    // refused: no address can be built from such a host (nginx's own 500, not a ZETA error)
+    let status = resp.status();
+    let body = resp.text().await?;
+    assert_eq!(
+        status, 500,
+        "the proof for another path was accepted? {body:?}"
+    );
+
+    // a host that is no host name, or a scheme that is none, is refused the same way, whichever
+    // header carries it
+    for (name, value) in [
+        (
+            "forwarded",
+            format!("for=\"{client}\";host=\"pep@evil.example\";proto=http"),
+        ),
+        (
+            "forwarded",
+            format!("for=\"{client}\";host=\"{authority}\";proto=\"x y\""),
+        ),
+        ("x-forwarded-host", "pep;x".to_string()),
+    ] {
+        let dpop = tokens.valid_dpop_proof("GET", real.as_str())?;
+        let resp = SHARED_CLIENT
+            .get(real.clone())
+            .bearer_auth(&tokens.access_token)
+            .header("dpop", &dpop)
+            .header(name, &value)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 500, "{name}: {value}");
+    }
+    Ok(())
+}
+
+/// The request path arrives decoded from nginx and is escaped again, and the `htu` path is
+/// converted to the same normal form, before the two are compared. A proof for a path with an
+/// escaped `#`, `?`, `%` or space, or with a `|`, `^` or `:` that the client leaves raw (as
+/// `reqwest` does) or escapes (as Python or JavaScript encoders do), fits a request for that path,
+/// however the path is written (answered 404 by nginx, as the file does not exist). It does not
+/// fit another path that decodes to something similar. An escaped `/` or `;` is not equal to the
+/// raw one.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn dpop_htu_matches_a_request_path_with_encoded_characters(
+    #[future(awt)] context: &TestContext,
+    #[future(awt)] nginx: NginxLease,
+) -> Result<()> {
+    nginx.wait_ready().await?;
+
+    let base = nginx.url().await?;
+    let port = base.port().context("port")?;
+    let authority = format!("{}:{port}", base.host_str().context("host")?);
+    let tokens = context.tokens().await?;
+    let client = &tokens.access_token_data.claims.ip_address;
+    let forwarded = format!("for=\"{client}\";host=\"{authority}\";proto=http");
+
+    // `./`, as `empty.json:x` would else be read as a URL with the scheme `empty.json`
+    let url = |path: &str| base.join(&format!("./{path}"));
+    let request = |proof_for: &str, request_path: &str| -> Result<reqwest::RequestBuilder> {
+        let dpop = tokens.valid_dpop_proof("GET", url(proof_for)?.as_str())?;
+        Ok(SHARED_CLIENT
+            .get(url(request_path)?)
+            .bearer_auth(&tokens.access_token)
+            .header("dpop", dpop)
+            .header("forwarded", &forwarded))
+    };
+
+    for path in [
+        "empty.json%23x",
+        "empty.json%3Fx",
+        "empty.json%2523x",
+        "empty.json%20x",
+        // left raw by `url`, so by reqwest clients
+        "empty.json|x",
+        "empty.json^x",
+        "empty.json:x",
+        "empty.json@x",
+        "empty.json+x",
+        "empty.json;x",
+        // escaped, as Python's `quote` or JavaScript's `encodeURIComponent` write them
+        "empty.json%3Ax",
+        "empty.json%40x",
+        "empty.json%2Bx",
+        "empty.json%2Cx",
+    ] {
+        let resp = request(path, path)?.send().await?;
+        assert_eq!(resp.status(), 404, "{path}: proof for the same path");
+    }
+
+    // the same path, written differently in the proof and in the request line
+    for (proof_for, request_path) in [
+        ("empty.json%7Cx", "empty.json|x"),
+        ("empty.json|x", "empty.json%7Cx"),
+        ("empty.json%7cx", "empty.json|x"),
+        ("empty.json%5Ex", "empty.json^x"),
+        ("empty.json%65x", "empty.jsonex"), // `%65` is `e`: an unreserved byte
+        ("empty.json%3Ax", "empty.json:x"),
+        ("empty.json:x", "empty.json%3Ax"),
+        ("empty.json%3ax", "empty.json%3Ax"),
+        ("empty.json%40x", "empty.json@x"),
+    ] {
+        let resp = request(proof_for, request_path)?.send().await?;
+        assert_eq!(
+            resp.status(),
+            404,
+            "proof for {proof_for}, request for {request_path}"
+        );
+    }
+
+    // `%2523` decodes to `%23`, `%23` to `#`: different paths, so the proof does not carry over
+    let resp = request("empty.json%23x", "empty.json%2523x")?
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 401, "proof for another path");
+
+    // An escaped `/` or `;` in the proof is not equal to the raw one, and nginx hands over the
+    // decoded `/` or `;`: a proof for the escaped form never fits, so a client that escapes them
+    // is refused. The other direction is open: nginx hands over the same path for `/x%2Fy` and
+    // `/x/y`, so a proof for the raw one also fits a request that carried `%2F`. That is a limit
+    // of comparing with the decoded path.
+    for path in ["empty.json%2Fx", "empty.json%3Bx"] {
+        let resp = request(path, path)?.send().await?;
+        assert_eq!(resp.status(), 401, "{path}: escaped structure character");
+    }
     Ok(())
 }

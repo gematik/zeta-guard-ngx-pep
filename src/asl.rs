@@ -44,10 +44,11 @@ use crate::conf::MainConfig;
 use crate::error::{ToHttpResponse, ZetaAslResult};
 use crate::headers::pep_forwarded_element;
 use crate::ocsp_cache::ocsp_cache;
-use crate::otel::{request_span, traced_outbound, traced_request};
+use crate::otel::{origin_only, request_span, traced_outbound, traced_request};
 use crate::request_body::read_request_body;
-use crate::request_ops::RequestOps;
+use crate::request_ops::{InvalidRequestAddress, RequestOps};
 use crate::response::{Body, Response};
+use crate::security_event;
 use crate::session_cache::ShmSessionCache;
 use crate::{Module, ModuleCtx, SELF_URL_CV};
 
@@ -70,7 +71,7 @@ static UNACCEPTABLE: LazyLock<Response> = LazyLock::new(|| {
     )
 });
 
-#[instrument(skip(request), fields(body=body.len()), err)]
+#[instrument(level = "debug", skip(request), fields(body=body.len()), err)]
 async fn handle_m1(request: &mut Request, body: &[u8]) -> ZetaAslResult<Response> {
     ModuleCtx::set_is_asl(request, "handle_m1");
 
@@ -97,7 +98,7 @@ async fn handle_m1(request: &mut Request, body: &[u8]) -> ZetaAslResult<Response
     ))
 }
 
-#[instrument(skip(request), fields(body=body.len()), err)]
+#[instrument(level = "debug", skip(request), fields(body=body.len()), err)]
 async fn handle_m3(request: &mut Request, cid: String, body: &[u8]) -> ZetaAslResult<Response> {
     ModuleCtx::set_is_asl(request, "handle_m3");
 
@@ -125,7 +126,8 @@ async fn handle_m3(request: &mut Request, cid: String, body: &[u8]) -> ZetaAslRe
 // "/http://internal:9090/secret" resolve to http://internal:9090/secret.
 fn join_path(base: Url, target: &str) -> Result<Url> {
     if !target.starts_with('/') || target.starts_with("//") {
-        bail!("{target} is not in origin-form");
+        // the target is client-chosen (decrypted inner request): keep it out of the error (A_27260)
+        bail!("inner request target is not in origin-form");
     }
     let url = base.join(target).context("parse error")?;
     // WHATWG parsing treats e.g. "/\host" or "/\t/host" as scheme-relative for http(s), which the
@@ -136,7 +138,10 @@ fn join_path(base: Url, target: &str) -> Result<Url> {
         || url.host() != base.host()
         || url.port_or_known_default() != base.port_or_known_default()
     {
-        bail!("{url} is not relative to {base}");
+        bail!(
+            "inner request target is not relative to {}",
+            origin_only(&base)
+        );
     }
     Ok(url)
 }
@@ -144,7 +149,18 @@ fn join_path(base: Url, target: &str) -> Result<Url> {
 // initialized in ngx_http_pep_init_worker, after fork
 pub static ASL_CLIENT: OnceLock<Client> = OnceLock::new();
 
-#[instrument(skip(request), fields(body=body.len()), err)]
+/// A host or scheme that the forwarding headers name and that cannot be part of an address is a
+/// bad request of the client (CAPEC 272), as it is a DPoP error on a `pep on` location. Any other
+/// failure to determine the address is an internal error.
+fn address_error(err: anyhow::Error) -> AslError {
+    if err.is::<InvalidRequestAddress>() {
+        AslError::BadRequest(err)
+    } else {
+        AslError::InternalError(err)
+    }
+}
+
+#[instrument(level = "debug", skip(request), fields(body=body.len()), err)]
 async fn handle_subrequest(
     request: &mut Request,
     cid: String,
@@ -208,7 +224,8 @@ async fn handle_subrequest(
     let url = join_path(Url::parse(url).context("unparseable base url")?, path)
         .map_err(|err| AslError::BadRequest(anyhow!("error resolving request target: {err}")))?;
 
-    let (mut subrequest, span) = traced_outbound!(client, method, url, "inner_request");
+    let (mut subrequest, span) =
+        traced_outbound!(client, method, url, "inner_request", redact_path);
 
     for header in inner_request.headers.iter() {
         match header.name.to_lowercase().as_str() {
@@ -225,9 +242,17 @@ async fn handle_subrequest(
             // encrypted inner request — we want our handle_subrequest span to
             // be the parent on the loopback hop, not whatever the client set.
             "traceparent" | "tracestate" => {}
+            // Marks the loopback hop for the access-log filter (misc/config/http_common.conf);
+            // only the PEP may set it.
+            "zeta-asl-inner" => {}
             // The client-chosen inner Host must not steer the loopback hop (e.g. nginx builds a
             // directory redirect's Location from it); it is pinned to the outer Host below.
             "host" => {}
+            // The relay frames the loopback request from the body it sends (below). A copied
+            // length or encoding announces bytes that never follow, and nginx then takes them
+            // from the next request on this pooled connection — HTTP request smuggling (CWE-444).
+            // hyper keeps a caller-set Content-Length even when the body is empty.
+            "content-length" | "transfer-encoding" => {}
             _ => subrequest = subrequest.header(header.name, header.value),
         };
     }
@@ -240,7 +265,7 @@ async fn handle_subrequest(
 
     // A_28439: emit this PEP's RFC 7239 Forwarded element.
     let forwarded = {
-        let (scheme, host, port) = request.eigenurl_parts()?;
+        let (scheme, host, port) = request.eigenurl_parts().map_err(address_error)?;
         let authority = match port {
             Some(port) => format!("{host}:{port}"),
             None => host.to_string(),
@@ -250,10 +275,13 @@ async fn handle_subrequest(
     };
 
     subrequest = subrequest.header("forwarded", forwarded);
+    subrequest = subrequest.header("zeta-asl-inner", "1");
     subrequest = subrequest.body(body);
 
+    // reqwest's error text names the full URL, i.e. the inner path and query (A_27260)
     let (status, headers, bytes) = traced_request(subrequest, span)
         .await
+        .map_err(reqwest::Error::without_url)
         .context("inner request failed")?;
 
     let mut response_bytes = ngx::collections::Vec::new_in(request.pool());
@@ -298,7 +326,7 @@ async fn handle_subrequest(
     })
 }
 
-#[instrument(skip(request), err)]
+#[instrument(level = "debug", skip(request), err)]
 fn handle_cert_data(request: &mut Request, path: String) -> ZetaAslResult<Response> {
     if request.method() != "GET" {
         return Ok(Response::new(HTTPStatus::NOT_ALLOWED));
@@ -319,12 +347,23 @@ fn handle_cert_data(request: &mut Request, path: String) -> ZetaAslResult<Respon
     })
 }
 
-#[instrument(skip(request), err)]
+#[instrument(level = "debug", skip(request), err)]
 async fn asl_handler(request: &mut Request) -> ZetaAslResult<Response> {
     let path = request.path().to_string();
     let path = path.strip_suffix("/").unwrap_or(&path);
 
-    if path.starts_with("/CertData.") {
+    let is_cert_data = path.starts_with("/CertData.");
+    if is_cert_data || request.method() != "POST" {
+        // These paths and methods answer without reading a body. Left unread, nginx parses it as
+        // the next request on this (pooled) connection — HTTP request smuggling (CWE-444);
+        // RFC 9112 §9.3 requires either reading the whole body or closing the connection.
+        if !request.discard_request_body().is_ok() {
+            return Err(AslError::BadRequest(anyhow!(
+                "request body could not be discarded"
+            )));
+        }
+    }
+    if is_cert_data {
         return handle_cert_data(request, path.to_string());
     }
     if request.method() != "POST" {
@@ -335,6 +374,12 @@ async fn asl_handler(request: &mut Request) -> ZetaAslResult<Response> {
         Ok(body) => body,
         Err(status) => {
             error!(status=%status.0, "client body read failed");
+            // The body wasn't fully read (that's what failed), so its unread remainder would be
+            // parsed as the next request on this connection unless it's closed — same risk as
+            // above. We answer with the read failure's own status, as before, but force the
+            // connection closed: nginx's lingering_close (on by default) then drains and
+            // discards whatever is still on the wire instead of leaving it for the next request.
+            request.as_mut().set_keepalive(0);
             return Ok(Response::new(status));
         }
     };
@@ -386,22 +431,7 @@ pub fn handler(request: &mut Request) -> Status {
         async move {
             let response = asl_handler(request).await.inspect_err(|err| {
                 if let Some(capec) = asl_capec(err) {
-                    let capec_id = capec.id();
-                    let capec_name = capec.name();
-                    let detail = tracing::field::display(&err);
-                    let origin = "pep";
-                    let client_ip = request.get_client_ip();
-                    // Set by the access phase when `pep on` validated a token for this request.
-                    let user_roles = ModuleCtx::user_role(request).as_str();
-                    error!(
-                        attackDetection.capecId=%capec_id,
-                        attackDetection.capecName=%capec_name,
-                        attackDetection.detail=detail,
-                        attackDetection.origin=origin,
-                        attackDetection.clientIP=client_ip,
-                        user.roles=user_roles,
-                        "possible attack detected: {err}"
-                    );
+                    security_event::attack_detected(request, capec, err, None);
                 }
             });
 
@@ -440,14 +470,34 @@ pub fn handler(request: &mut Request) -> Status {
 
 #[cfg(test)]
 mod tests {
-    use anyhow::Result;
+    use anyhow::{Result, anyhow};
+    use asl::AslError;
     use reqwest::Url;
 
-    use crate::asl::join_path;
+    use crate::asl::{address_error, join_path};
+    use crate::capec::{Capec, asl_capec};
+    use crate::request_ops::normalized_uri;
 
     // same shape as SELF_URL_CV
     fn base() -> Url {
         Url::parse("http://127.0.0.1:8003").expect("base url")
+    }
+
+    // A host that is no host name is the client's doing: a bad request, reported with a CAPEC.
+    #[test]
+    fn host_without_an_address_is_a_bad_request() {
+        let err = normalized_uri("http", "pep@evil.example", Some(80), "/").expect_err("refused");
+        let err = address_error(err);
+        assert!(matches!(err, AslError::BadRequest(_)), "{err:?}");
+        assert_eq!(Some(Capec::ProtocolManipulation), asl_capec(&err));
+    }
+
+    // Any other failure to determine the address is an internal error, not reported.
+    #[test]
+    fn other_address_errors_are_internal() {
+        let err = address_error(anyhow!("unable to determine eigenurl from Request"));
+        assert!(matches!(err, AslError::InternalError(_)), "{err:?}");
+        assert_eq!(None, asl_capec(&err));
     }
 
     #[test]
@@ -522,6 +572,22 @@ mod tests {
                 join_path(base(), target).is_err(),
                 "{target:?} → {:?}",
                 join_path(base(), target)
+            );
+        }
+    }
+
+    #[test]
+    fn join_path_errors_do_not_echo_the_target() {
+        // A_27260: the error ends up in logs; the target is client-chosen
+        for target in [
+            "http://evil.example/secret-path?q=secret-query",
+            "//evil.example/secret-path",
+            "/\\evil.example/secret-path?q=secret-query",
+        ] {
+            let err = join_path(base(), target).unwrap_err().to_string();
+            assert!(
+                !err.contains("secret-path") && !err.contains("secret-query"),
+                "{target:?} → {err}"
             );
         }
     }

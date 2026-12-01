@@ -635,21 +635,11 @@ pub async fn context() -> &'static TestContext {
     })
 }
 
-/// Waits for the attack-detection line of a request from `client_ip` in the shared nginx test
-/// log and returns it. The PEP writes its logs to stdout in `PepStdoutFormat` (also when it
-/// exports to OTLP, see `src/otel.rs`).
-pub async fn attack_log_line(client_ip: &str) -> Result<String> {
-    let needle = format!("attackDetection.clientIP=\"{client_ip}\"");
-    timeout(Duration::from_secs(5), async {
-        loop {
-            if let Ok(log) = fs::read_to_string("./prefix/test.log")
-                && let Some(line) = log.lines().rev().find(|l| l.contains(&needle))
-            {
-                return line.to_string();
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .with_context(|| format!("no attack-detection log line for {client_ip} in prefix/test.log"))
+/// Whether the shared nginx test log (the PEP's stdout) holds an attack-detection line for a
+/// request from `client_ip`. Attack logs are exported over OTLP only (see `src/otel.rs`).
+pub fn attack_log_on_console(client_ip: &str) -> Result<bool> {
+    let log = fs::read_to_string("./prefix/test.log").context("prefix/test.log")?;
+    Ok(log
+        .lines()
+        .any(|line| line.contains("possible attack detected") && line.contains(client_ip)))
 }

@@ -103,12 +103,14 @@ impl ZetaError {
         }
     }
 
-    // A_29850: errors raised by the PEP carry `zeta-error-origin: pep`, so the ZETA-Client can tell
-    // them apart from errors of the resource server — but only if the ZETA-Client is the one to
-    // act on them. PoPP errors (missing or invalid token) are addressed to the caller, who supplies
-    // the token: the client must hand them on instead of re-authenticating.
+    // A_29850: errors raised by the PEP with status 401 or 403 carry `zeta-error-origin: pep`, so
+    // the ZETA-Client can tell them apart from errors of the resource server — but only if the
+    // ZETA-Client is the one to act on them. PoPP errors (missing or invalid token) are addressed
+    // to the caller, who supplies the token: the client must hand them on instead of
+    // re-authenticating.
+    // A_29851: PEP errors with any other status (400, 500, …) must not carry the header.
     fn carries_error_origin(&self) -> bool {
-        match self {
+        let addressed_to_client = match self {
             Self::PoPP(_) | Self::PoPPMissing | Self::PoPPInvalidActor { .. } => false,
             Self::AccessToken(_)
             | Self::AccessTokenInvalid(_)
@@ -119,7 +121,8 @@ impl ZetaError {
             | Self::ProxyHeadersMissing
             | Self::AslSessionExpired(_, _)
             | Self::Internal(_) => true,
-        }
+        };
+        addressed_to_client && matches!(self.http_code(), 401 | 403)
     }
 
     pub fn response(&self, base: Uri) -> anyhow::Result<Response> {
@@ -194,15 +197,16 @@ mod tests {
         Ok(())
     }
 
+    // A_29850: PEP errors with status 401 or 403 carry the header.
     #[test]
-    fn error_response_carries_zeta_error_origin_header() -> Result<()> {
+    fn error_origin_set_on_401_and_403() -> Result<()> {
         let variants: Vec<ZetaError> = vec![
             ZetaError::AccessToken(anyhow!("expired")),
             ZetaError::AccessTokenInvalid(anyhow!("bad sig")),
             ZetaError::DPoP(anyhow!("missing")),
             ZetaError::ImpossibleTravel(anyhow!("too fast")),
-            ZetaError::Proxy(anyhow!("upstream died")),
-            ZetaError::Internal(anyhow!("oops")),
+            ZetaError::RevokedSession,
+            ZetaError::AslSessionExpired("cid".into(), 0),
         ];
 
         for error in variants {
@@ -221,8 +225,9 @@ mod tests {
     }
 
     // A_29850: PoPP errors are addressed to the caller, not the ZETA-Client.
+    // A_29851: PEP errors with a status other than 401/403 never carry the header.
     #[test]
-    fn popp_error_response_has_no_zeta_error_origin_header() -> Result<()> {
+    fn error_origin_absent_on_popp_and_other_statuses() -> Result<()> {
         let variants: Vec<ZetaError> = vec![
             ZetaError::PoPP(anyhow!("invalid")),
             ZetaError::PoPPMissing,
@@ -230,6 +235,9 @@ mod tests {
                 access_token_sub: "a".into(),
                 actor_id: "b".into(),
             },
+            ZetaError::Proxy(anyhow!("upstream died")),
+            ZetaError::ProxyHeadersMissing,
+            ZetaError::Internal(anyhow!("oops")),
         ];
 
         for error in variants {

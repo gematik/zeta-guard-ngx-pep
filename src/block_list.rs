@@ -114,10 +114,10 @@ impl ShmBlockList {
     /// verbatim (whatever the PDP assigned), so every pod holds the same entry.
     /// Re-banning a sid keeps the later expiry; replays of an equal/older ban
     /// are no-ops.
-    #[instrument(skip(self))]
+    #[instrument(level = "debug", skip(self))]
     pub fn apply(&'static self, block: &Block) -> Result<()> {
         let Some(key) = Sid::new(&block.what) else {
-            warn!(sid = %block.what, "sid exceeds SID_MAX ({SID_MAX}); refusing to block");
+            warn!("sid exceeds SID_MAX ({SID_MAX}); refusing to block");
             return Ok(());
         };
         let meta = Meta {
@@ -127,10 +127,14 @@ impl ShmBlockList {
         let mut map = self.shared.map.write();
         if let Some(existing) = map.get_mut(&key) {
             if meta.until > existing.until {
-                info!(sid = %block.what, until = block.until, was = existing.until, "extended block");
+                info!(until = block.until, was = existing.until, "extended block");
                 *existing = meta;
             } else {
-                debug!(sid = %block.what, until = block.until, held = existing.until, "block already held; ignoring");
+                debug!(
+                    until = block.until,
+                    held = existing.until,
+                    "block already held; ignoring"
+                );
             }
             return Ok(());
         }
@@ -139,34 +143,35 @@ impl ShmBlockList {
         // counter's internals are not ours to hold it across.
         drop(map);
         crate::metrics::SESSION_BLOCKED_COUNT.add(1, &[]);
-        info!(sid = %block.what, until = block.until, "applied block");
+        info!(until = block.until, "applied block");
         Ok(())
     }
 
     pub fn is_blocked(&'static self, sid: &str) -> Result<bool> {
         self.maybe_cleanup_expired_blocks();
         let Some(key) = Sid::new(sid) else {
-            warn!(sid, "sid exceeds SID_MAX ({SID_MAX}); cannot match a block");
+            warn!("sid exceeds SID_MAX ({SID_MAX}); cannot match a block");
             return Ok(false);
         };
         let map = self.shared.map.read();
         Ok(map.get(&key).is_some_and(|m| m.until > utc_now()))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "debug", skip(self))]
     fn cleanup_expired(&'static self) {
         let mut map = self.shared.map.write();
         let now = utc_now();
         let to_remove: Vec<_> = map
             .iter()
             .filter(|&(_k, v)| v.until <= now)
-            .map(|(k, _v)| {
-                debug!(sid = k.as_str(), "expire");
-                *k
-            })
+            .map(|(k, _v)| *k)
             .collect();
+        let expired = to_remove.len();
         for key in to_remove {
             map.remove(&key);
+        }
+        if expired > 0 {
+            debug!(expired, "expired blocks removed");
         }
     }
 

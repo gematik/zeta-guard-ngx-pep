@@ -58,7 +58,8 @@ use crate::headers::{
 };
 use crate::jwk_cache::JwkCacheOps;
 use crate::otel::{request_span, traced_outbound, traced_request};
-use crate::request_ops::{ConfigOps, RequestOps, normalized_uri};
+use crate::request_ops::{ConfigOps, InvalidRequestAddress, RequestOps, normalized_uri};
+use crate::security_event;
 use crate::typify::{
     AccessTokenPayload, AccessTokenPayloadAud, AccessTokenPayloadPlatform, ClientData,
     ClientDataPlatform, DPoPProofJwtPayload, ZetaUserInfo,
@@ -82,7 +83,7 @@ pub(crate) static BLOCK_LIST: LazyLock<ShmBlockList> = LazyLock::new(|| {
         .expect("ShmBlockList")
 });
 
-#[instrument(skip(token), err)]
+#[instrument(level = "debug", skip(token), err)]
 async fn verify_access_token(
     main_config: &MainConfig,
     location_config: &LocationConfig,
@@ -228,7 +229,7 @@ fn popp_to_verify(
     }
 }
 
-#[instrument(skip(popp), err)]
+#[instrument(level = "debug", skip(popp), err)]
 async fn verify_popp(
     location_config: &LocationConfig,
     access_token_sub: &str,
@@ -306,7 +307,7 @@ async fn verify_popp(
 
     let actor_id = token_data.claims["actorId"]
         .as_str()
-        .context("actorId missing")?
+        .ok_or_else(|| ZetaError::PoPP(anyhow::anyhow!("actorId missing")))?
         .to_string();
 
     if access_token_sub != actor_id {
@@ -319,7 +320,7 @@ async fn verify_popp(
     Ok(token_data)
 }
 
-#[instrument(skip(ath, access_token_claims, dpop), err)]
+#[instrument(level = "debug", skip(ath, access_token_claims, dpop), err)]
 async fn verify_dpop(
     location_config: &LocationConfig,
     access_token_claims: &AccessTokenPayload,
@@ -419,7 +420,8 @@ async fn verify_dpop(
     // ignoring any query and fragment parts.”
     let htu: Uri = payload.claims.htu.try_into()?;
     if htu.query().is_some() {
-        bail!("htu contains query: {htu}");
+        // no `{htu}`: path and query of the request must not reach logs (A_27260)
+        bail!("htu contains query");
     }
     // request_uri is normalized as well
     let htu = normalized_uri(
@@ -431,10 +433,40 @@ async fn verify_dpop(
         htu.path(),
     )?;
     if request_uri != htu {
-        anyhow::bail!("htu invalid: want {}; got {}", request_uri, htu);
+        // The path can carry identifiers (and, for decrypted ASL requests, is the inner path), so
+        // its value stays out of the error, which ends up in attack-detection logs (A_27260). Only
+        // name which parts differ; scheme and authority are the PEP's own address and safe to log.
+        let origin_differs =
+            request_uri.scheme() != htu.scheme() || request_uri.authority() != htu.authority();
+        let mut parts = Vec::new();
+        if request_uri.scheme() != htu.scheme() {
+            parts.push("scheme");
+        }
+        if request_uri.authority() != htu.authority() {
+            parts.push("authority");
+        }
+        if request_uri.path() != htu.path() {
+            parts.push("path");
+        }
+        let parts = parts.join(", ");
+        if origin_differs {
+            anyhow::bail!(
+                "htu invalid: {parts} mismatch (want origin {}; got {})",
+                uri_origin(&request_uri),
+                uri_origin(&htu)
+            );
+        }
+        anyhow::bail!("htu invalid: {parts} mismatch");
     }
 
     Ok(())
+}
+
+/// `scheme://authority` of `uri`: what may be logged of a request target without its path (A_27260).
+fn uri_origin(uri: &Uri) -> String {
+    let scheme = uri.scheme_str().unwrap_or_default();
+    let authority = uri.authority().map(|a| a.as_str()).unwrap_or_default();
+    format!("{scheme}://{authority}")
 }
 
 async fn send_revocation(revocation_url: &Url, access_token: &str) -> anyhow::Result<()> {
@@ -459,7 +491,7 @@ async fn send_revocation(revocation_url: &Url, access_token: &str) -> anyhow::Re
 
 /// A_25484-03: `user_role` (Versicherter|Leistungserbringer|Unbekannt) is the breakdown the
 /// impossible-travel counter is split by, same as `user.roles` of the attack-detection log.
-#[instrument(skip(access_token, user_role), fields(user.roles = user_role.as_str()))]
+#[instrument(level = "debug", skip(access_token, user_role), fields(user.roles = user_role.as_str()))]
 async fn verify_client_ip(
     revocation_url: Option<Url>,
     access_token: &str,
@@ -480,7 +512,7 @@ async fn verify_client_ip(
                 user_role.as_str(),
             )],
         );
-        warn!("client_ip {client_ip} != token_ip {token_ip}");
+        warn!("client IP does not match the IP address of the access token");
         if let Some(revocation_url) = revocation_url
             && let Err(err) = send_revocation(&revocation_url, access_token).await
         {
@@ -512,11 +544,11 @@ fn user_info_from_claims(claims: &AccessTokenPayload) -> anyhow::Result<ZetaUser
 
 fn parse_birthdate(raw: &str) -> Option<NaiveDate> {
     raw.parse::<NaiveDate>()
-        .inspect_err(|err| warn!("ignoring access token birthdate {raw:?}: {err}"))
+        .inspect_err(|err| warn!("ignoring unparsable access token birthdate: {err}"))
         .ok()
 }
 
-#[instrument(skip(request), err)]
+#[instrument(level = "debug", skip(request), err)]
 async fn pep_handler<R: RequestOps + ConfigOps>(request: &mut R) -> ZetaResult<()> {
     // Fail fast (and loudly) if a proxied location didn't pull in `proxy_headers.conf`: the PEP
     // relies on its `proxy_set_header … ""` strips to keep client credentials from leaking
@@ -532,7 +564,18 @@ async fn pep_handler<R: RequestOps + ConfigOps>(request: &mut R) -> ZetaResult<(
     let main_config = request.main_config()?;
     let location_config = request.location_config()?;
     let http_method = request.method();
-    let eigenurl: Uri = request.eigenurl_normalized()?;
+    // The address is built from forwarding headers the client can set. A host or scheme from which
+    // no address can be built (a path, `?`, `#` or `@` in the host, an unknown scheme without a
+    // port) is an attempt on the DPoP binding and is reported as one, with a CAPEC; as an
+    // internal error it would not be (see `zeta_capec`). Any other failure to determine the
+    // address stays an internal error.
+    let eigenurl: Uri = request.eigenurl_normalized().map_err(|err| {
+        if err.is::<InvalidRequestAddress>() {
+            ZetaError::DPoP(err)
+        } else {
+            ZetaError::Internal(err)
+        }
+    })?;
 
     let client_ip = request.get_client_ip().map(String::from);
 
@@ -542,7 +585,17 @@ async fn pep_handler<R: RequestOps + ConfigOps>(request: &mut R) -> ZetaResult<(
         request.set_zeta_upstream_header(ZETA_VAR_CLIENT_ADDRESS, ip);
     }
 
-    debug!(?main_config, ?location_config, http_method, %eigenurl, client_ip, now, "effective config");
+    // origin only: the path can be the inner path of a decrypted ASL request (A_27260)
+    let eigenorigin = uri_origin(&eigenurl);
+    debug!(
+        ?main_config,
+        ?location_config,
+        http_method,
+        eigenorigin,
+        client_ip,
+        now,
+        "effective config"
+    );
 
     let access_token = request
         .get_authorization_token()
@@ -708,31 +761,14 @@ pub fn handler(request: &mut Request) -> Status {
             }
             Err(err) => {
                 if let Some(capec) = zeta_capec(&err) {
-                    let capec_id = capec.id();
-                    let capec_name = capec.name();
-                    let detail = tracing::field::display(&err);
-                    let origin = "pep";
-                    let client_ip = request.get_client_ip();
                     // A_25484-03, impossible-travel KPI: the telemetry gateway counts these
                     // events by `type`, not by CAPEC ID, so the KPI does not depend on *which*
                     // CAPEC an error maps to. It does depend on `zeta_capec` returning one at
                     // all: this event is only logged for errors with a CAPEC mapping. The
                     // breakdown (Versicherter|Leistungserbringer|Unbekannt) is `user.roles`.
-                    // `type` is only set for impossible travel; for other errors it is `None`
-                    // and tracing omits the field.
                     let attack_type = matches!(err, ZetaError::ImpossibleTravel(_))
                         .then_some("impossible_travel");
-                    let user_roles = ModuleCtx::user_role(request).as_str();
-                    error!(
-                        attackDetection.capecId=%capec_id,
-                        attackDetection.capecName=%capec_name,
-                        attackDetection.detail=detail,
-                        attackDetection.origin=origin,
-                        attackDetection.clientIP=client_ip,
-                        attackDetection.type=attack_type,
-                        user.roles=user_roles,
-                        "possible attack detected: {err}"
-                    );
+                    security_event::attack_detected(request, capec, &err, attack_type);
                 }
                 let response = request
                     .eigenurl_normalized()
@@ -829,6 +865,55 @@ mod tests {
     fn make_jwt<T: Serialize>(mut header: Header, claims: T) -> String {
         header.kid = Some("kid".to_string());
         encode(&header, &claims, &EC_PRIVATE_KEY).expect("jwt")
+    }
+
+    /// A request whose handler stops at `eigenurl_normalized`, which fails with `error`.
+    async fn handler_result_for_address_error(
+        error: impl Fn() -> anyhow::Error + Send + 'static,
+    ) -> ZetaError {
+        let mut request = RequestMock::default();
+        request
+            .request
+            .expect_proxy_strips_present()
+            .returning(|| Some(true));
+        request
+            .request
+            .expect_ensure_header_out()
+            .returning(|_name, _value| Ok(()));
+        request
+            .request
+            .expect_method()
+            .returning(|| "GET".to_string());
+        request
+            .request
+            .expect_eigenurl_normalized()
+            .returning(move || Err(error()));
+
+        pep_handler(&mut request).await.expect_err("rejected")
+    }
+
+    // A host from which no address can be built is rejected as a DPoP error, which `zeta_capec`
+    // reports with a CAPEC; as an internal error it would not be reported.
+    #[tokio::test]
+    async fn host_without_an_address_is_reported_as_dpop_error() {
+        let err = handler_result_for_address_error(|| {
+            normalized_uri("http", "pep:8081/victim#", Some(8081), "/").expect_err("host refused")
+        })
+        .await;
+        assert!(matches!(err, ZetaError::DPoP(_)), "{err:?}");
+        assert!(zeta_capec(&err).is_some());
+    }
+
+    // Any other failure to determine the address (no usable host header, a path that is not
+    // UTF-8) is not an attack on the DPoP binding: an internal error, not reported.
+    #[tokio::test]
+    async fn other_address_errors_stay_internal() {
+        let err = handler_result_for_address_error(|| {
+            anyhow!("unable to determine eigenurl from Request")
+        })
+        .await;
+        assert!(matches!(err, ZetaError::Internal(_)), "{err:?}");
+        assert!(zeta_capec(&err).is_none());
     }
 
     #[rstest]
@@ -1222,7 +1307,27 @@ mod tests {
             "http://localhost/invalid".try_into().expect("uri"),
         )
         .await;
-        assert!(result.is_err_and(|err| err.to_string().contains("htu invalid")));
+        // A_27260: the error reaches attack-detection logs and must not name the path
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("htu invalid"), "{err}");
+        assert!(err.contains("htu invalid: path mismatch"), "{err}");
+        assert!(!err.contains("/invalid") && !err.contains("/htu"), "{err}");
+
+        // origin mismatch names the origins, still not the path
+        let result = verify_dpop(
+            &request_mock.lcfg,
+            &at,
+            &ath,
+            &dpop,
+            now,
+            "GET",
+            "http://other.example/secret-path".try_into().expect("uri"),
+        )
+        .await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("authority, path mismatch"), "{err}");
+        assert!(err.contains("want origin http://other.example"), "{err}");
+        assert!(!err.contains("secret-path"), "{err}");
 
         // access token cnf mismatch
 
@@ -1410,6 +1515,16 @@ mod tests {
         // actorId must still match access_token_sub
         let result = verify_popp(&request_mock.lcfg, "other", &popp, now, None).await;
         assert!(matches!(result, Err(ZetaError::PoPPInvalidActor { .. })));
+
+        // missing actorId → PoPP error (403), not Internal (500)
+        let mut header = Header::new(Algorithm::ES256);
+        header.typ = Some("vnd.telematik.popp+jwt".to_string());
+        let no_actor = make_jwt(header, serde_json::json!({"iat": iat}));
+        let result = verify_popp(&request_mock.lcfg, "sub", &no_actor, now, None).await;
+        assert!(
+            matches!(result, Err(ZetaError::PoPP(_))),
+            "missing actorId, got {result:?}"
+        );
     }
 
     #[rstest]

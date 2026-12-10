@@ -1435,3 +1435,197 @@ async fn asl_inner_target_stays_local(
     let _ = echo_server.await;
     Ok(())
 }
+
+/// The address a proof's `htu` is compared with comes from the forwarding headers and the request
+/// path. A `Forwarded` host carrying a path and `#:<port>` used to end that address at the `#`
+/// (the parser drops the fragment), so a proof issued for one path was accepted for a request to
+/// another: here a proof for `other.json` opens `empty.json`.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn dpop_htu_is_not_taken_from_a_forwarded_host_with_a_path(
+    #[future(awt)] context: &TestContext,
+    #[future(awt)] nginx: NginxLease,
+) -> Result<()> {
+    nginx.wait_ready().await?;
+
+    let base = nginx.url().await?;
+    let real = base.join("empty.json")?; // where the request is routed to
+    let other = base.join("other.json")?; // what the proof is issued for
+    let port = base.port().context("port")?;
+    let authority = format!("{}:{port}", base.host_str().context("host")?);
+
+    let access_token = context.access_token().await?;
+    let ath = Base64UrlUnpadded::encode_string(&Sha256::digest(&access_token));
+    // every request needs a proof of its own; the PEP remembers the `jti`s
+    let proof = || {
+        create_dpop_proof(
+            &context.registration,
+            "GET",
+            other.as_str(),
+            Some(&ath),
+            None,
+        )
+    };
+
+    // control: with the plain forwarded host the proof does not fit the request
+    let resp = context
+        .client
+        .get(real.clone())
+        .bearer_auth(&access_token)
+        .header("dpop", proof()?)
+        .header("forwarded", format!("host=\"{authority}\";proto=http"))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 401, "control: proof for another path");
+    let error: HttpZetaErrorResponse = resp.json().await?;
+    assert_eq!(error.error, "DPoP", "control: {error:?}");
+
+    // the host names the path of the proof and ends in `#:<port>`
+    let resp = context
+        .client
+        .get(real.clone())
+        .bearer_auth(&access_token)
+        .header("dpop", proof()?)
+        .header(
+            "forwarded",
+            format!("host=\"{authority}{}#:{port}\";proto=http", other.path()),
+        )
+        .send()
+        .await?;
+    // refused: no address can be built from such a host (nginx's own 500, not a ZETA error)
+    let status = resp.status();
+    let body = resp.text().await?;
+    assert_eq!(
+        status, 500,
+        "the proof for another path was accepted? {body:?}"
+    );
+
+    // a host that is no host name, or a scheme that is none, is refused the same way, whichever
+    // header carries it
+    for (name, value) in [
+        (
+            "forwarded",
+            "host=\"pep@evil.example\";proto=http".to_string(),
+        ),
+        ("forwarded", format!("host=\"{authority}\";proto=\"x y\"")),
+        ("x-forwarded-host", "pep;x".to_string()),
+    ] {
+        let dpop = create_dpop_proof(
+            &context.registration,
+            "GET",
+            real.as_str(),
+            Some(&ath),
+            None,
+        )?;
+        let resp = context
+            .client
+            .get(real.clone())
+            .bearer_auth(&access_token)
+            .header("dpop", dpop)
+            .header(name, &value)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 500, "{name}: {value}");
+    }
+    Ok(())
+}
+
+/// The request path arrives decoded from nginx and is escaped again, and the `htu` path is
+/// converted to the same normal form, before the two are compared. A proof for a path with an
+/// escaped `#`, `?`, `%` or space, or with a `|`, `^` or `:` that the client leaves raw (as
+/// `reqwest` does) or escapes (as Python or JavaScript encoders do), fits a request for that path,
+/// however the path is written (answered 404 by nginx, as the file does not exist). It does not
+/// fit another path that decodes to something similar. An escaped `/` or `;` is not equal to the
+/// raw one.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn dpop_htu_matches_a_request_path_with_encoded_characters(
+    #[future(awt)] context: &TestContext,
+    #[future(awt)] nginx: NginxLease,
+) -> Result<()> {
+    nginx.wait_ready().await?;
+
+    let base = nginx.url().await?;
+    let port = base.port().context("port")?;
+    let authority = format!("{}:{port}", base.host_str().context("host")?);
+    let forwarded = format!("host=\"{authority}\";proto=http");
+    let access_token = context.access_token().await?;
+    let ath = Base64UrlUnpadded::encode_string(&Sha256::digest(&access_token));
+
+    // `./`, as `empty.json:x` would else be read as a URL with the scheme `empty.json`
+    let url = |path: &str| base.join(&format!("./{path}"));
+    let request = |proof_for: &str, request_path: &str| -> Result<reqwest::RequestBuilder> {
+        let dpop = create_dpop_proof(
+            &context.registration,
+            "GET",
+            url(proof_for)?.as_str(),
+            Some(&ath),
+            None,
+        )?;
+        Ok(context
+            .client
+            .get(url(request_path)?)
+            .bearer_auth(&access_token)
+            .header("dpop", dpop)
+            .header("forwarded", &forwarded))
+    };
+
+    for path in [
+        "empty.json%23x",
+        "empty.json%3Fx",
+        "empty.json%2523x",
+        "empty.json%20x",
+        // left raw by `url`, so by reqwest clients
+        "empty.json|x",
+        "empty.json^x",
+        "empty.json:x",
+        "empty.json@x",
+        "empty.json+x",
+        "empty.json;x",
+        // escaped, as Python's `quote` or JavaScript's `encodeURIComponent` write them
+        "empty.json%3Ax",
+        "empty.json%40x",
+        "empty.json%2Bx",
+        "empty.json%2Cx",
+    ] {
+        let resp = request(path, path)?.send().await?;
+        assert_eq!(resp.status(), 404, "{path}: proof for the same path");
+    }
+
+    // the same path, written differently in the proof and in the request line
+    for (proof_for, request_path) in [
+        ("empty.json%7Cx", "empty.json|x"),
+        ("empty.json|x", "empty.json%7Cx"),
+        ("empty.json%7cx", "empty.json|x"),
+        ("empty.json%5Ex", "empty.json^x"),
+        ("empty.json%65x", "empty.jsonex"), // `%65` is `e`: an unreserved byte
+        ("empty.json%3Ax", "empty.json:x"),
+        ("empty.json:x", "empty.json%3Ax"),
+        ("empty.json%3ax", "empty.json%3Ax"),
+        ("empty.json%40x", "empty.json@x"),
+    ] {
+        let resp = request(proof_for, request_path)?.send().await?;
+        assert_eq!(
+            resp.status(),
+            404,
+            "proof for {proof_for}, request for {request_path}"
+        );
+    }
+
+    // `%2523` decodes to `%23`, `%23` to `#`: different paths, so the proof does not carry over
+    let resp = request("empty.json%23x", "empty.json%2523x")?
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 401, "proof for another path");
+
+    // An escaped `/` or `;` in the proof is not equal to the raw one, and nginx hands over the
+    // decoded `/` or `;`: a proof for the escaped form never fits, so a client that escapes them
+    // is refused. The other direction is open: nginx hands over the same path for `/x%2Fy` and
+    // `/x/y`, so a proof for the raw one also fits a request that carried `%2F`. That is a limit
+    // of comparing with the decoded path.
+    for path in ["empty.json%2Fx", "empty.json%3Bx"] {
+        let resp = request(path, path)?.send().await?;
+        assert_eq!(resp.status(), 401, "{path}: escaped structure character");
+    }
+    Ok(())
+}

@@ -205,7 +205,128 @@ fn try_parse_host(host: Option<&str>) -> Option<(&str, &str, Option<u16>)> {
     })
 }
 
+/// Appends one byte of a path to `out`, in normal form.
+///
+/// The same path can be written in several ways: `/a|b`, `/a%7Cb` and `/a%7cb` mean the same.
+/// Before two paths are compared, both are converted to one fixed form, the normal form:
+/// - Unreserved bytes (`A-Z a-z 0-9 - . _ ~`) stay as they are.
+/// - Every other byte becomes a percent-escape with uppercase hex digits: `|` becomes `%7C`.
+/// - Exception: a raw `/` or `;` stays as it is. They separate path segments and path parameters,
+///   and servers differ on whether `%2F` and `%3B` mean the same. So if the byte came as an escape
+///   (`escaped`), it stays an escape and is not equal to the raw one.
+fn push_path_byte(out: &mut String, byte: u8, escaped: bool) {
+    use std::fmt::Write;
+
+    match byte {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+            out.push(byte as char)
+        }
+        b'/' | b';' if !escaped => out.push(byte as char),
+        _ => {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+}
+
+/// The path of a request, converted to normal form (see `push_path_byte`).
+///
+/// nginx has already decoded the path: `/a%23b` arrives as `/a#b`, `/a%2523b` as `/a%23b`. So every
+/// byte here is plain data. A `?`, `#` or `%` is not a delimiter or the start of an escape, and is
+/// escaped again. nginx cannot be undone for what it merged when decoding: `%2F` and `/`, `%3B`
+/// and `;`, `%3A` and `:` arrive identical.
+fn encode_request_path(decoded: &str) -> String {
+    let mut encoded = String::with_capacity(decoded.len());
+    for byte in decoded.bytes() {
+        push_path_byte(&mut encoded, byte, false);
+    }
+    encoded
+}
+
+/// The path of an `htu`, converted to the same normal form as the request path (see
+/// `push_path_byte`).
+///
+/// The client may write the path as it likes, raw or escaped: `|` or `%7c`, `:` or `%3a`. Every
+/// escape (`%XX`) is decoded and then written again in normal form. So `/a|b` and `/a%7cb` both
+/// become `/a%7Cb`, which is also what the request path `/a|b` becomes. RFC 9449 4.3 asks for this
+/// before the `htu` is compared (RFC 3986 6.2.2.1: uppercase hex digits; 6.2.2.2: escapes of
+/// unreserved bytes are decoded). Dot segments (`/./`, `/../`) are not touched: nginx has already
+/// removed them from the request path, so an `htu` that still has them cannot match it.
+fn normalize_path(path: &str) -> String {
+    let hex = |byte: Option<&u8>| byte.and_then(|&byte| (byte as char).to_digit(16));
+    let bytes = path.as_bytes();
+    let mut normalized = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(high), Some(low)) = (hex(bytes.get(i + 1)), hex(bytes.get(i + 2)))
+        {
+            push_path_byte(&mut normalized, (high * 16 + low) as u8, true);
+            i += 3;
+        } else {
+            push_path_byte(&mut normalized, bytes[i], false);
+            i += 1;
+        }
+    }
+    normalized
+}
+
+/// The scheme or host that the forwarding headers name cannot be part of an address: the host is
+/// not a host name or IP address (it carries a path, `?`, `#`, `@`, a quote, ...), or the scheme
+/// is unknown and no port is given. The client can set those headers, so `pep_handler` reports
+/// this as an attempt on the DPoP binding. Any other failure to determine the address stays an
+/// internal error. The message does not repeat the value, which the client chose.
+#[derive(Debug, thiserror::Error)]
+#[error("request address invalid: {0}")]
+pub struct InvalidRequestAddress(String);
+
+/// Checks the characters of a host, as a `Host` header or a `Forwarded` `host` carries it without
+/// the port: letters, digits, `-`, `.` and `_` for a host name, or hex digits, `:` and `.` between
+/// brackets for an IP literal. A path, `?`, `#`, `@` (user information), quotes, `;`, `,` and white
+/// space do not belong in a host and are refused. The structure is not checked: `[::::]` passes.
+/// That is enough to keep such characters out of the address, the logs and the `Forwarded` header
+/// that the ASL handler sends to the loopback request.
+fn check_host(host: &str) -> std::result::Result<(), InvalidRequestAddress> {
+    let valid = match host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        Some(address) => {
+            !address.is_empty()
+                && address
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() || byte == b':' || byte == b'.')
+        }
+        None => {
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+        }
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(InvalidRequestAddress(
+            "host is not a host name or IP address".to_string(),
+        ))
+    }
+}
+
+/// A scheme as RFC 3986 writes it: a letter, then letters, digits, `+`, `-` or `.`.
+fn check_scheme(scheme: &str) -> std::result::Result<(), InvalidRequestAddress> {
+    let mut bytes = scheme.bytes();
+    let valid = bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    if valid {
+        Ok(())
+    } else {
+        Err(InvalidRequestAddress("scheme is not valid".to_string()))
+    }
+}
+
 pub fn normalized_uri(scheme: &str, host: &str, port: Option<u16>, path: &str) -> Result<Uri> {
+    check_scheme(scheme)?;
+    check_host(host)?;
     let scheme = scheme.to_ascii_lowercase();
     let host = host.to_ascii_lowercase();
     let port = port
@@ -216,14 +337,31 @@ pub fn normalized_uri(scheme: &str, host: &str, port: Option<u16>, path: &str) -
             "http" | "ws" => Some(80),
             _ => None,
         })
-        .ok_or_else(|| anyhow!("unknown scheme {scheme}, and no port specified"))?;
+        .ok_or_else(|| {
+            InvalidRequestAddress("unknown scheme, and no port specified".to_string())
+        })?;
 
-    let uri = match (scheme.as_str(), port) {
-        (scheme @ ("https" | "wss"), 443) => format!("{scheme}://{host}{path}"),
-        (scheme @ ("http" | "ws"), 80) => format!("{scheme}://{host}{path}"),
-        (scheme, port) => format!("{scheme}://{host}:{port}{path}"),
+    // The parts are assembled structurally, never as text that is parsed again. As text, a host
+    // taken from a forwarding header could carry `/`, `?` or `#` and decide which part of the
+    // address the parser takes as authority, path and fragment (the fragment is dropped without
+    // an error): the DPoP `htu` would then be compared with something other than the request.
+    // `check_host` refuses such a host; the authority parser is a second guard.
+    let authority = match (scheme.as_str(), port) {
+        ("https" | "wss", 443) | ("http" | "ws", 80) => host,
+        (_, port) => format!("{host}:{port}"),
     };
-    Ok(uri.parse()?)
+    // `path` is a URL path, escapes allowed. Convert it to normal form, so that the request path
+    // and the `htu` path can be compared. (The request path goes through `encode_request_path`
+    // first: nginx has decoded it, so it is not yet a URL path.)
+    let path = normalize_path(path);
+    let path = if path.is_empty() { "/" } else { path.as_str() };
+
+    Ok(Uri::builder()
+        .scheme(scheme.as_str())
+        .authority(authority.as_str())
+        .path_and_query(path)
+        .build()
+        .map_err(|err| InvalidRequestAddress(err.to_string()))?)
 }
 
 impl RequestOps for ngx::http::Request {
@@ -232,7 +370,9 @@ impl RequestOps for ngx::http::Request {
     }
 
     fn eigenurl_parts(&self) -> Result<(&str, &str, Option<u16>)> {
-        try_parse_forwarded_host(self.get_header_in("forwarded"))
+        // checked here, where every use of the parts starts: the ASL handler writes them into the
+        // `Forwarded` header of its loopback request, not only into an address
+        let (scheme, host, port) = try_parse_forwarded_host(self.get_header_in("forwarded"))
             .or_else(|| {
                 try_parse_xforwarded(
                     self.get_header_in("x-forwarded-proto"),
@@ -241,13 +381,21 @@ impl RequestOps for ngx::http::Request {
                 )
             })
             .or_else(|| try_parse_host(self.get_header_in("host")))
-            .ok_or_else(|| anyhow!("unable to determine eigenurl from Request"))
+            .ok_or_else(|| anyhow!("unable to determine eigenurl from Request"))?;
+        check_scheme(scheme)?;
+        check_host(host)?;
+        Ok((scheme, host, port))
     }
 
     /// NOTE: does not contain query, per rfc9449 (DPoP)
     fn eigenurl_normalized(&self) -> Result<Uri> {
         let (scheme, host, port) = self.eigenurl_parts()?;
-        normalized_uri(scheme, host, port, self.path().to_str()?)
+        normalized_uri(
+            scheme,
+            host,
+            port,
+            &encode_request_path(self.path().to_str()?),
+        )
     }
 
     fn get_client_ip(&self) -> Option<&str> {
@@ -554,6 +702,210 @@ mod tests {
         );
         // with unparseable port
         assert_eq!(None, try_parse_host(Some("host:invalid")));
+    }
+
+    // The htu comparison must not run on an address the request does not have: a forwarding
+    // header host that carries a path and `#:<port>` used to end the parsed address at the `#`.
+    #[test]
+    fn normalized_uri_rejects_host_with_url_delimiters() {
+        for host in [
+            "pep:8081/path#",
+            "pep:8081/path",
+            "pep#",
+            "pep?x",
+            "pep:8081/path#:8081",
+            // not a host name: user information, quotes, separators, white space, a port, empty
+            "pep@evil.example",
+            "user:pw@pep",
+            "pep\"x",
+            "pep\";for=\"1.2.3.4",
+            "pep;x",
+            "pep,x",
+            "pe p",
+            "pep:8081",
+            "",
+            "[::1",
+            "[]",
+            "[zz]",
+        ] {
+            let err = normalized_uri("http", host, Some(8081), "/real")
+                .expect_err(&format!("host {host:?} was accepted"));
+            assert!(err.is::<InvalidRequestAddress>(), "{host:?}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn scheme_without_an_address_is_refused() {
+        // not a scheme, or unknown and without a port to say where it goes
+        for (scheme, port) in [
+            ("ht tp", Some(80)),
+            ("ht;tp", Some(80)),
+            ("http\"", Some(80)),
+            ("", Some(80)),
+            ("1http", Some(80)),
+            ("gopher", None),
+        ] {
+            let err = normalized_uri(scheme, "host", port, "/").expect_err("refused");
+            assert!(err.is::<InvalidRequestAddress>(), "{scheme:?}: {err:?}");
+        }
+        // an unknown scheme with a port is still an address (it will not match a real `htu`)
+        assert!(normalized_uri("gopher", "host", Some(70), "/").is_ok());
+    }
+
+    #[test]
+    fn host_names_and_ip_literals_are_accepted() -> Result<()> {
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "pep.example",
+            "Pep_1.Example.",
+            "[::1]",
+            "[2001:db8::1]",
+            "[::ffff:1.2.3.4]",
+        ] {
+            normalized_uri("https", host, None, "/")
+                .map_err(|err| anyhow!("host {host:?}: {err}"))?;
+        }
+        Ok(())
+    }
+
+    // `normalize_path` only sees what `Uri` lets through when the `htu` is parsed (`verify_dpop`).
+    // Raw `"`, `\`, `^`, `{`, `|`, `}` and non-ASCII bytes pass and are normalized; a raw space,
+    // `<`, `>` or backtick does not pass, and the proof is refused.
+    #[test]
+    fn raw_characters_that_uri_accepts_and_refuses_in_an_htu_path() {
+        for c in ['"', '\\', '^', '{', '|', '}', '\u{e4}'] {
+            let htu = format!("http://host/a{c}b");
+            assert!(htu.parse::<Uri>().is_ok(), "{c:?} is refused by Uri");
+        }
+        for c in [' ', '<', '>', '`'] {
+            let htu = format!("http://host/a{c}b");
+            assert!(htu.parse::<Uri>().is_err(), "{c:?} is accepted by Uri");
+        }
+    }
+
+    #[test]
+    fn crafted_forwarded_host_does_not_yield_an_address() {
+        let (scheme, host, port) =
+            try_parse_forwarded_host(Some("host=\"pep:8081/victim#:8081\";proto=http"))
+                .expect("forwarded host");
+        assert!(normalized_uri(scheme, host, port, "/real").is_err());
+
+        let (scheme, host, port) =
+            try_parse_host(Some("pep:8081/victim#:8081")).expect("host header");
+        assert!(normalized_uri(scheme, host, port, "/real").is_err());
+
+        // X-Forwarded-Host has a parsing path of its own (split at the first `:`)
+        let (scheme, host, port) =
+            try_parse_xforwarded(None, Some("pep/victim#:8081"), None).expect("x-forwarded-host");
+        assert!(normalized_uri(scheme, host, port, "/real").is_err());
+    }
+
+    #[test]
+    fn request_path_is_converted_to_normal_form() -> Result<()> {
+        for (decoded, encoded) in [
+            ("/a/b-c_d.e~f", "/a/b-c_d.e~f"),
+            ("/a#b", "/a%23b"),
+            ("/a?b", "/a%3Fb"),
+            // nginx decodes `%2523` to `%23`: the percent sign is data
+            ("/a%23b", "/a%2523b"),
+            ("/100%", "/100%25"),
+            ("/my doc", "/my%20doc"),
+            ("/\u{e4}", "/%C3%A4"),
+            ("/q\"<>\\^`{|}", "/q%22%3C%3E%5C%5E%60%7B%7C%7D"),
+            // everything but unreserved bytes is escaped; only `/` and `;` stay raw
+            (
+                "/a:b@c,d+e=f&g$h!i'(j)*[k]",
+                "/a%3Ab%40c%2Cd%2Be%3Df%26g%24h%21i%27%28j%29%2A%5Bk%5D",
+            ),
+            ("/a;b/c", "/a;b/c"),
+        ] {
+            assert_eq!(encoded, encode_request_path(decoded));
+        }
+
+        // `#` and `%` stay apart in the address (`%23` and `%2523`); the address has no query
+        let hash = normalized_uri("http", "host", Some(123), &encode_request_path("/a#b"))?;
+        let percent = normalized_uri("http", "host", Some(123), &encode_request_path("/a%23b"))?;
+        assert_eq!("http://host:123/a%23b".parse::<Uri>()?, hash);
+        assert_eq!("http://host:123/a%2523b".parse::<Uri>()?, percent);
+        assert_ne!(hash, percent);
+        let question = normalized_uri("http", "host", Some(123), &encode_request_path("/a?b"))?;
+        assert!(question.query().is_none());
+        Ok(())
+    }
+
+    // The htu path and the request path have the same normal form. Each pair is the path as the
+    // client writes it in the htu, and the path nginx hands over for the same request.
+    #[test]
+    fn htu_path_and_request_path_have_the_same_normal_form() -> Result<()> {
+        let htu = |path: &str| normalized_uri("http", "host", Some(123), path);
+        let request = |decoded: &str| {
+            normalized_uri("http", "host", Some(123), &encode_request_path(decoded))
+        };
+
+        for (htu_path, request_decoded) in [
+            // the characters `url` (reqwest) leaves raw, and others a client may leave raw
+            ("/a|b", "/a|b"),
+            ("/a^b", "/a^b"),
+            ("/a{b}", "/a{b}"),
+            ("/a\"b", "/a\"b"),
+            ("/a\\b", "/a\\b"),
+            ("/\u{e4}", "/\u{e4}"),
+            // the same, escaped; lowercase hex
+            ("/a%7Cb", "/a|b"),
+            ("/a%7cb", "/a|b"),
+            ("/a%5eb", "/a^b"),
+            ("/%C3%A4", "/\u{e4}"),
+            // an escape of an unreserved byte is that byte
+            ("/%41bc", "/Abc"),
+            ("/a%2Db%7Ec", "/a-b~c"),
+            // what other encoders write (Python quote, JavaScript encodeURIComponent) or leave
+            // raw (url): the same path either way
+            ("/a%3Ab", "/a:b"),
+            ("/a:b", "/a:b"),
+            ("/x%40y", "/x@y"),
+            ("/a%2Bb%2Cc%3Dd%26e%24f", "/a+b,c=d&e$f"),
+            ("/a%21b%27c%28d%29e%2Af", "/a!b'c(d)e*f"),
+            ("/a%5Bb%5D", "/a[b]"),
+            ("/a;b", "/a;b"),
+            // the escapes for `#`, `?` and `%` are data in the request path
+            ("/a%23b", "/a#b"),
+            ("/a%3Fb", "/a?b"),
+            ("/a%25b", "/a%b"),
+            // a malformed escape is a literal percent sign
+            ("/a%zzb", "/a%zzb"),
+            ("/a%4", "/a%4"),
+        ] {
+            assert_eq!(
+                htu(htu_path)?,
+                request(request_decoded)?,
+                "htu {htu_path:?} and request {request_decoded:?}"
+            );
+        }
+
+        // different paths stay different
+        assert_ne!(htu("/a%2Fb")?, request("/a/b")?); // an escaped slash is not a segment border
+        assert_ne!(htu("/a%3Bb")?, request("/a;b")?); // nor is an escaped `;` a path parameter
+        assert_ne!(htu("/a%23b")?, request("/a%23b")?); // `%2523` arrives as `%23`: a percent sign
+        assert_ne!(htu("/a%7Cb")?, request("/a%7Cb")?);
+        assert_ne!(htu("/a")?, request("/b")?);
+        Ok(())
+    }
+
+    // A path that is already in normal form does not change when it is normalized again.
+    #[test]
+    fn normalizing_the_encoded_request_path_changes_nothing() {
+        for decoded in (0u8..=0x7F)
+            .map(|byte| format!("/a{}b", byte as char))
+            .chain([
+                "/\u{e4}x".to_string(),
+                "/\u{20ac}".to_string(),
+                "/%41".to_string(),
+            ])
+        {
+            let encoded = encode_request_path(&decoded);
+            assert_eq!(encoded, normalize_path(&encoded), "{decoded:?}");
+        }
     }
 
     #[test]

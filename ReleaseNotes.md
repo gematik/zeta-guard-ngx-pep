@@ -2,10 +2,16 @@
 
 # Release Notes ZETA PEP
 
+## Release 1.2.4
+
 ## Release 1.2.3
 
 ### fixed
 
+- DPoP: a `Forwarded` or `Host` value with a path and `#:<port>` made the PEP compare the proof's
+  `htu` with another address than the request's, so a proof for one path was accepted for others.
+  The address is built from its parts now; a host or scheme that cannot be part of an address is
+  refused (nginx's 500 page), and paths written differently (`|` or `%7C`) compare equal.
 - ASL (hardening, CWE-444, HTTP request smuggling): `/CertData.*` and non-`POST` requests to
   `/ASL` discard an unread request body instead of leaving it on the connection for nginx to
   parse as the next request. The PEP's own connections to nginx are not pooled on this branch,

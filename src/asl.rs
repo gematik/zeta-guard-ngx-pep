@@ -42,7 +42,7 @@ use crate::conf::MainConfig;
 use crate::error::{ToHttpResponse, ZetaAslResult};
 use crate::ocsp_cache::ocsp_cache;
 use crate::request_body::read_request_body;
-use crate::request_ops::RequestOps;
+use crate::request_ops::{InvalidRequestAddress, RequestOps};
 use crate::response::{Body, Response};
 use crate::session_cache::ShmSessionCache;
 use crate::{ASL_CLIENT, Module, SELF_URL_CV, ngx_log_error};
@@ -135,6 +135,16 @@ fn join_path(base: Url, target: &str) -> Result<Url> {
     Ok(url)
 }
 
+/// A host or scheme that the forwarding headers name and that cannot be part of an address is a
+/// bad request of the client. Any other failure to determine the address is an internal error.
+fn address_error(err: anyhow::Error) -> AslError {
+    if err.is::<InvalidRequestAddress>() {
+        AslError::BadRequest(err)
+    } else {
+        AslError::InternalError(err)
+    }
+}
+
 async fn handle_subrequest(
     request: &mut Request,
     cid: String,
@@ -220,7 +230,7 @@ async fn handle_subrequest(
     }
 
     // A_28439: emit this PEP's RFC 7239 Forwarded element.
-    let (scheme, host, port) = request.eigenurl_parts()?;
+    let (scheme, host, port) = request.eigenurl_parts().map_err(address_error)?;
     let authority = match port {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
@@ -399,14 +409,31 @@ pub fn handler(request: &mut Request) -> Status {
 
 #[cfg(test)]
 mod tests {
-    use anyhow::Result;
+    use anyhow::{Result, anyhow};
+    use asl::AslError;
     use reqwest::Url;
 
-    use crate::asl::join_path;
+    use crate::asl::{address_error, join_path};
+    use crate::request_ops::normalized_uri;
 
     // same shape as SELF_URL_CV
     fn base() -> Url {
         Url::parse("http://127.0.0.1:8003").expect("base url")
+    }
+
+    // A host that is no host name is the client's doing: a bad request.
+    #[test]
+    fn host_without_an_address_is_a_bad_request() {
+        let err = normalized_uri("http", "pep@evil.example", Some(80), "/").expect_err("refused");
+        let err = address_error(err);
+        assert!(matches!(err, AslError::BadRequest(_)), "{err:?}");
+    }
+
+    // Any other failure to determine the address is an internal error.
+    #[test]
+    fn other_address_errors_are_internal() {
+        let err = address_error(anyhow!("unable to determine eigenurl from Request"));
+        assert!(matches!(err, AslError::InternalError(_)), "{err:?}");
     }
 
     #[test]

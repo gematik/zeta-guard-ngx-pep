@@ -17,6 +17,85 @@ Conventions for release notes:
   breaking changes inline with `**BREAKING**`.
 -->
 
+## Release 2.0.3
+
+### Breaking Changes
+
+- ASL: an inner request is refused if it announces a body other than the one it carries. With
+  a `Transfer-Encoding` header the answer is status 501 with the new ASL error code 105
+  ("not implemented"); the PEP does not decode inner bodies, and such a body used to reach
+  the upstream still encoded. With a `Content-Length` that is not the length of the bytes
+  after the inner head, the answer is status 400 with ASL error code 101 ("bad request");
+  the header used to be dropped and the request forwarded. Clients must send the inner body
+  unencoded and either state its exact length or omit `Content-Length`.
+- PoPP: the `signed_jwks_uri` of the entity statement must be on the origin (scheme, host,
+  port) of `pep_popp_issuer`, otherwise the key set is not fetched and a PoPP token is
+  answered with status 403. Move the key set to the issuer's host or point `pep_popp_issuer`
+  at its host. Redirects are no longer followed for the entity statement and the key set, so
+  `pep_popp_issuer` must be the final address. (CWE-918)
+
+### fixed
+
+- ASL: an OCSP response is stapled only if its signature and validity period verify; it was
+  cached and stapled unchecked, so one substituted response broke the handshakes of verifying
+  clients for up to `pep_asl_ocsp_ttl`. The responder must sign with the CA from
+  `pep_asl_ca_cert` or a certificate that CA issued for OCSP signing; any other responder
+  certificate must be listed in the new directive `pep_asl_ocsp_signer_cert` (CWE-347).
+- PoPP: an error for an entity statement or key set that is not a signed document no longer
+  contains the response body, only its size, and neither do the `kid` of a key set nor the
+  message of a header that cannot be parsed. An empty `signed_jwks_uri` is refused.
+- An empty PoPP response, and a PoPP or PDP key set with a key without `kid`, are errors now
+  instead of crashing the worker.
+- PoPP: the cached entity statement and signed JWKS are no longer used past their signed `exp`
+  (previously up to `pep_jwks_max_lifetime` plus grace).
+- The ASL handshake no longer draws its server-side randomness (ephemeral ECDH key, ML-KEM
+  encapsulation randomness, handshake IV) from a generator whose state nginx workers inherited
+  from the master. All workers, including those restarted after a crash or reload, previously
+  replayed the same random stream; the randomness now comes from the operating system.
+- A PoPP token whose `actorId` differs from the `sub` of the access token no longer writes
+  either value (Telematik-ID or KVNR) to the logs, traces, error response and attack-detection
+  event. (A_25744, A_28960)
+- The security event `zeta.attack_detected` was also recorded as a span event of the request span
+  `pep::request` (`attackDetection.*`, with client IP and error text). It is now exported as an
+  OTLP log record only; log record and metrics are unchanged. Other events of the request remain
+  part of the trace. (A_28960, A_28964)
+- ASL: the inner response no longer carries the framing of the PEP-internal hop it was read
+  from. A response of unknown length (e.g. a chunked answer of the upstream) was returned with
+  `Transfer-Encoding: chunked` and `Connection: keep-alive` although its body is not
+  chunk-encoded, so clients that honour the header failed to read it. The inner response now
+  states its body length in exactly one `Content-Length` and omits the hop-by-hop headers
+  `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer`, `Transfer-Encoding` and
+  `Upgrade`. Responses without a body (HEAD, 1xx, 204, 304) keep the length they came with.
+- ASL: the hop-by-hop headers `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer`,
+  `Upgrade` and `Expect` of an inner request are no longer forwarded. An inner
+  `Connection: close` made the PEP open a new internal connection for every request.
+- The legacy WebSocket headers `Sec-WebSocket-Key1` and `Sec-WebSocket-Key2` (Hixie-76) are
+  no longer forwarded to upstreams, neither from direct nor from ASL inner requests. An upstream
+  on Netty read an 8-byte body for them that the request did not have and took it from the next
+  client's request on the pooled connection, which then failed (CWE-444).
+- `ossl_hsm`: a signature from the HSM proxy is used only if it is exactly two components of
+  the key's field size, each below the curve order, and fits the buffer OpenSSL provided.
+  An oversized signature was copied past that buffer and corrupted the nginx worker's memory.
+- A WebSocket location forwarded every `Upgrade` request, not only `websocket`. With an upstream
+  that accepts another protocol (for example `h2c` on Jetty or Undertow), a client with a valid
+  token got a tunnel to the upstream on which the PEP checks nothing.
+  - The `$connection_upgrade` map in `http_common.conf` yields `upgrade` only for
+    `Upgrade: websocket`, so no other upgrade is offered to the upstream.
+  - `proxy_headers.conf` no longer forwards `HTTP2-Settings`.
+  - Configurations with their own WebSocket locations should also reject other protocols there,
+    see the example in `misc/docker/nginx.conf`:
+    `if ($http_upgrade !~* "^(websocket)?$") { return 400; }`
+- Log records on stdout and the `attackDetection.detail` of the security event escape control
+  characters and Unicode line separators (`\n`, `\r`, `\u{1b}`, `\u{2028}` …). A client could put
+  a line break into a value that reaches an error text, such as the unsigned `kid` of an access
+  token, and so add log records of its own wording (CWE-117).
+
+### changed
+
+- bumps
+  - nginx to 1.31.11
+  - nginx-ingress to 5.8.2
+
 ## Release 2.0.2
 
 ### NOTE
@@ -31,7 +110,7 @@ Conventions for release notes:
   scope is now `ngx_pep::security_event` (previously `ngx_pep::pep` or `ngx_pep::asl`); body and
   attributes are unchanged. Deployments that collect them from the container log, or select them
   by scope, must take them from the telemetry gateway and select them by event name instead. All
-  other logs still go to stdout. See `docs/security-events.md`. (A_25746)
+  other logs still go to stdout. See `docs/reference/Telemetry.md`. (A_25746)
 - The 500 errors of the PEP (`Proxy`, `ProxyHeadersMissing`, `Internal`) no longer carry the
   header `zeta-error-origin: pep`, which is reserved for PEP errors with status 401 or 403
   (A_29851). Clients that took the header as the sign of any PEP error must use the status
@@ -157,7 +236,7 @@ upgraded and the emSign roots are removed from the system trust store)
   (mTLS, A_28830). `HSM_PROXY_CLIENT_CERT` and `HSM_PROXY_CLIENT_KEY` name PEM files with the
   certificate (chain) and its private key; they are read once at start and require an
   `https://` address.
-- Security KPI for impossible travel (A_25484-03, ZETAP-2296): the "possible attack detected"
+- Security KPI for impossible travel (A_25484-03): the "possible attack detected"
   log of an impossible-travel rejection now carries `attackDetection.type="impossible_travel"`
   (CAPEC 560 is shared with other errors), next to `user.roles` (see below) as the breakdown by
   user role. The metric `zeta.impossible_travel_count` gets the attribute `user.roles` with the
@@ -254,10 +333,23 @@ upgraded and the emSign roots are removed from the system trust store)
   `pep_pdp_url`; a `jwks_uri` outside the issuer is fetched as advertised and logged.
   Unset (default) keeps the previous behaviour.
 
+## Release 1.3.7
+
+### fixed
+
+- DPoP: a `Forwarded` or `Host` value with a path and `#:<port>` made the PEP compare the proof's
+  `htu` with another address than the request's, so a proof for one path was accepted for others.
+  The address is built from its parts now; a host or scheme that cannot be part of an address is
+  refused (nginx's 500 page), and paths written differently (`|` or `%7C`) compare equal.
+
 ## Release 1.3.6
 
 ### fixed
 
+- ASL (CWE-444, HTTP request smuggling):
+  `/CertData.*` and non-`POST` requests to `/ASL` discard an unread request body instead of
+  leaving it on the connection for nginx to parse as the next request — on the connections the
+  PEP pools between ASL clients, that let one client plant a request ahead of another's.
 - ASL (CWE-444, HTTP request smuggling): the relay no longer copies the
   `Content-Length` and `Transfer-Encoding` of an inner request to the loopback hop but frames it
   from the body it sends. An inner request announcing a body it doesn't carry used to go out
@@ -405,7 +497,7 @@ upgraded and the emSign roots are removed from the system trust store)
 
 ### added
 
-- Session revocation (ZETAP-1010): with `pep_revocation_url` set, the PEP reports the
+- Session revocation: with `pep_revocation_url` set, the PEP reports the
   offending access token to the PDP when it detects an impossible-travel violation
   (`ip_address` claim != client ip), and subscribes to the PDP's block list as
   server-sent events — the connect delivers a snapshot, so a reconnect is also the
@@ -416,7 +508,7 @@ upgraded and the emSign roots are removed from the system trust store)
   list — **replicated across pods, query with `max`, never `sum`**),
   `zeta.blocked_request_count` and `zeta.impossible_travel_count` (both per-request,
   so `sum` is correct).
-- Implement otel traces,logs,metrics (ZETAP-907).
+- Implement otel traces,logs,metrics.
   W3C context is used to re-parent inner ASL requests, and forward tracecontext upstream.
   Metrics only cover items that could not be determined from spanmetrics already (e.g.
   upstream time histogram, /ASL→inner timings, etc.).
@@ -433,6 +525,55 @@ upgraded and the emSign roots are removed from the system trust store)
 - To fulfill A_25669-01 the authorization, dpop and popp headers are forwarded 
   to the upstream and not overridden by PEP. In future versions this will be configurable.
 
+## Release 1.2.4
+
+### fixed
+
+- DPoP: a `Forwarded` or `Host` value with a path and `#:<port>` made the PEP compare the proof's
+  `htu` with another address than the request's, so a proof for one path was accepted for others.
+  The address is built from its parts now; a host or scheme that cannot be part of an address is
+  refused (nginx's 500 page), and paths written differently (`|` or `%7C`) compare equal.
+
+## Release 1.2.3
+
+### fixed
+
+- ASL (hardening, CWE-444, HTTP request smuggling): `/CertData.*` and non-`POST` requests to
+  `/ASL` discard an unread request body instead of leaving it on the connection for nginx to
+  parse as the next request. The PEP's own connections to nginx are not pooled on this branch,
+  so a client cannot reach another client's requests through the ASL relay. The change matters
+  when a front proxy or load balancer reuses its connections to the PEP for several clients.
+- OpenSSL prefers the default provider for software keys; with a newer OpenSSL in the base image
+  the ASL signer key could end up in the HSM provider and the PEP failed to start with
+  `asl init: failed to sign ASL keys`
+
+### changed
+
+- Bumps:
+  - rust 1.100.0
+  - nginx 1.31.9 (NOTE: image ref changes from nginxinc/nginx-unprivileged to
+    nginx/nginx-unprivileged due to an upstream naming scheme change)
+  - nginx-ingress 5.8.0
+  - headers-more-nginx-module v0.42
+
+## Release 1.2.2
+
+### fixed
+
+- ASL: the inner request's `Host` header is no longer forwarded on the loopback hop; the outer
+  request's `Host` is used instead. The loopback hop targets `127.0.0.1`, never follows
+  redirects and never uses a proxy (with thanks to Machine Spirits UG)
+- ASL: inner request targets are only accepted in origin-form (`/path?query`) and always stay on
+  the PEP's own listener; a path like `/http://host/…` no longer redirects the inner request to
+  that host (with thanks to Machine Spirits UG)
+
+## Release 1.2.1
+
+### fixed
+
+- harden ASL subrequest target URL handling
+  (with thanks to Machine Spirits UG)
+
 ## Release 1.2.0
 
 ### added
@@ -441,7 +582,7 @@ upgraded and the emSign roots are removed from the system trust store)
 
 ### changed
 
-- Invalid access token headers (unparseable JWT) now return HTTP 401 instead of HTTP 500 (ZETAP-1003)
+- Invalid access token headers (unparseable JWT) now return HTTP 401 instead of HTTP 500
 - Missing or unsupported `kid`/`alg` in access token header now consistently return HTTP 401
 - Bumps nginx version to 1.31.2
 - Bumps nginx-ingress version to 5.5

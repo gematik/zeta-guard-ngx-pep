@@ -46,4 +46,5 @@ thiserror = "2.0"
 anyhow = "1"
 
 [dev-dependencies]
+libc = "0.2"
 x509-parser = "0.18"

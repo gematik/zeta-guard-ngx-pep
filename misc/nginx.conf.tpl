@@ -197,6 +197,14 @@ http \{
           return 200 "$http_zeta_asl_inner";
         }
 
+        ## see asl_inner_connection_close_keeps_loopback_connection: the Connection header the
+        ## request arrived with, and its ordinal on its connection
+        location = /connection \{
+          pep off;
+          default_type text/plain;
+          return 200 "$http_connection|$connection_requests";
+        }
+
         ## see tests/common/echo.rs
         location /echo/ \{
           include proxy_headers.conf;
@@ -213,6 +221,28 @@ http \{
             # inherited proxy_headers.conf — so re-include it here, or the PEP returns 500.
             include proxy_headers.conf;
             proxy_pass "http://127.0.0.1:{echo_port}/ws/";
+
+            if ($http_upgrade !~* "^(websocket)?$") \{ return 400; }
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+          }
+
+          # After the upgrade, the upstream reads one HTTP request from the tunnel and answers
+          # with the headers it received.
+          location /echo/ws-tunnel/ \{
+            include proxy_headers.conf;
+            proxy_pass "http://127.0.0.1:{echo_port}/ws/tunnel/";
+
+            if ($http_upgrade !~* "^(websocket)?$") \{ return 400; }
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+          }
+
+          # A WebSocket location without the `if`, to the plain echo endpoint: shows what an
+          # upstream receives for a non-WebSocket upgrade when the location does not reject it.
+          location /echo/ws-headers/ \{
+            include proxy_headers.conf;
+            proxy_pass "http://127.0.0.1:{echo_port}/";
 
             proxy_set_header Upgrade $http_upgrade;
             proxy_set_header Connection $connection_upgrade;

@@ -210,6 +210,12 @@ impl Response {
     /// Send headers + body, caller must finalize afterwards.
     #[instrument(level = "debug", skip(request))]
     pub fn send(&self, request: &mut Request) -> Status {
+        // A request body that no handler read must not stay on the connection, where nginx
+        // would parse it as the next request (RFC 9112 §9.3). No-op once the body was read.
+        if !request.discard_request_body().is_ok() {
+            request.as_mut().set_keepalive(0);
+        }
+
         request.set_status(self.status);
 
         for (header, value) in self.extra_headers.iter() {

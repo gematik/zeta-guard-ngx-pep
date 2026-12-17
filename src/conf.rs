@@ -147,6 +147,8 @@ pub struct MainConfig {
     pub asl_root_ca: Option<String>,
     pub asl_ocsp: OcspMode,
     pub asl_ocsp_ttl: Duration,
+    /// PEM file with additional certificates trusted to sign OCSP responses.
+    pub asl_ocsp_signer_cert: Option<String>,
     /// Size of the shared ASL session cache zone in bytes.
     pub asl_session_cache_size: usize,
     /// Lifetime of an established ASL session.
@@ -178,6 +180,7 @@ impl Default for MainConfig {
             asl_root_ca: None,
             asl_ocsp: Default::default(),
             asl_ocsp_ttl: Duration::from_hours(24), // A_24624-01 #1
+            asl_ocsp_signer_cert: None,
             asl_session_cache_size: 100 << 20,
             asl_session_ttl: Duration::from_hours(24),
             asl_handshake_ttl: Duration::from_mins(5),
@@ -444,6 +447,15 @@ conf_handler!(pep_asl_ocsp_ttl, MainConfig, |conf: &mut MainConfig,
     conf.asl_ocsp_ttl = parse_duration('m', val)?;
     Ok(ngx::core::NGX_CONF_OK)
 });
+
+conf_handler!(
+    pep_asl_ocsp_signer_cert,
+    MainConfig,
+    |conf: &mut MainConfig, val: &str| -> anyhow::Result<*mut c_char> {
+        conf.asl_ocsp_signer_cert = Some(non_empty(val)?);
+        Ok(ngx::core::NGX_CONF_OK)
+    }
+);
 
 conf_handler!(
     pep_asl_session_cache_size,
@@ -791,7 +803,7 @@ conf_handler!(
     }
 );
 
-pub(crate) static mut NGX_HTTP_PEP_COMMANDS: [ngx_command_t; 31] = [
+pub(crate) static mut NGX_HTTP_PEP_COMMANDS: [ngx_command_t; 32] = [
     main_command!("pep_pdp_issuer", pep_pdp_issuer),
     main_command!("pep_pdp_url", pep_pdp_url),
     main_command!("pep_revocation_url", pep_revocation_url),
@@ -815,6 +827,7 @@ pub(crate) static mut NGX_HTTP_PEP_COMMANDS: [ngx_command_t; 31] = [
     main_command!("pep_asl_root_ca", pep_asl_root_ca),
     main_command!("pep_asl_ocsp", pep_asl_ocsp),
     main_command!("pep_asl_ocsp_ttl", pep_asl_ocsp_ttl),
+    main_command!("pep_asl_ocsp_signer_cert", pep_asl_ocsp_signer_cert),
     main_command!("pep_asl_session_cache_size", pep_asl_session_cache_size),
     main_command!("pep_asl_session_ttl", pep_asl_session_ttl),
     main_command!("pep_asl_handshake_ttl", pep_asl_handshake_ttl),

@@ -62,6 +62,7 @@ mod conf;
 mod error;
 mod headers;
 mod jwk_cache;
+mod log_format;
 mod metrics;
 mod ocsp_cache;
 mod ossl_store;
@@ -475,6 +476,8 @@ fn telemetry_log_phase(request: &mut Request) -> Status {
 }
 
 pub static CLIENT: OnceLock<Client> = OnceLock::new();
+/// Client for key sets whose location comes from a remote document: never follows redirects.
+pub static JWKS_CLIENT: OnceLock<Client> = OnceLock::new();
 
 /// common config for all clients
 pub(crate) fn client_builder(conf: &MainConfig) -> ClientBuilder {
@@ -490,6 +493,20 @@ pub(crate) fn client_builder(conf: &MainConfig) -> ClientBuilder {
         .danger_accept_invalid_certs(conf.http_client_accept_invalid_certs)
 }
 
+/// Builder for [`JWKS_CLIENT`]: the common config, but never following a redirect.
+pub(crate) fn jwks_client_builder(conf: &MainConfig) -> ClientBuilder {
+    client_builder(conf).redirect(reqwest::redirect::Policy::none())
+}
+
+/// Sets up [`JWKS_CLIENT`] (also used by the tests, so they run the production setup).
+pub(crate) fn init_jwks_client(conf: &MainConfig) {
+    JWKS_CLIENT.get_or_init(|| {
+        jwks_client_builder(conf)
+            .build()
+            .expect("JWKS reqwest client")
+    });
+}
+
 #[cfg_attr(test, allow(unused))]
 mod prod {
 
@@ -500,7 +517,7 @@ mod prod {
     use reqwest::redirect::Policy;
 
     use crate::asl::ASL_CLIENT;
-    use crate::{CLIENT, Module, client_builder, otel};
+    use crate::{CLIENT, Module, client_builder, init_jwks_client, otel};
 
     pub extern "C" fn ngx_http_pep_init_worker(cycle: *mut ngx_cycle_t) -> ngx_int_t {
         ngx_tickle::init();
@@ -520,6 +537,8 @@ mod prod {
         otel::install();
 
         CLIENT.get_or_init(|| client_builder(conf).build().expect("reqwest client"));
+
+        init_jwks_client(conf);
 
         // ASL inner requests only ever target this PEP's own listener: never follow a redirect
         // off it, never route the loopback hop through a proxy.

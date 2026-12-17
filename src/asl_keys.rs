@@ -36,6 +36,9 @@ use openssl::nid::Nid;
 use openssl::ocsp::{OcspCertId, OcspRequest};
 use openssl::pkey::{PKey, Private, Public};
 use openssl::sign::Signer;
+use openssl::stack::Stack;
+use openssl::x509::store::{X509Store, X509StoreBuilder};
+use openssl::x509::verify::X509VerifyFlags;
 use openssl::x509::{X509, X509NameRef};
 use tracing::warn;
 
@@ -48,6 +51,48 @@ pub struct OcspConfig {
     pub ttl: Duration,
     pub cert_id: Option<OcspCertId>,
     pub request: Vec<u8>,
+    /// Trust material for verifying a fetched response before it is cached.
+    pub trust: Option<OcspTrust>,
+}
+
+/// What an OCSP response signature is verified against.
+pub struct OcspTrust {
+    /// Certificates accepted as responder as they are: the issuing CA and any
+    /// certificate from `pep_asl_ocsp_signer_cert`.
+    pub signers: Stack<X509>,
+    /// Anchor for a delegated responder certificate carried in the response;
+    /// it must be issued by the CA and allow OCSP signing.
+    pub store: X509Store,
+}
+
+pub fn build_ocsp_trust(ca: &X509, extra_signers: Vec<X509>) -> Result<OcspTrust> {
+    let mut signers = Stack::new()?;
+    signers.push(ca.clone())?;
+    for cert in extra_signers {
+        signers.push(cert)?;
+    }
+
+    let mut store = X509StoreBuilder::new()?;
+    store.add_cert(ca.clone())?;
+    // The issuing CA is an intermediate, so it has to be accepted as anchor.
+    store.set_flags(X509VerifyFlags::PARTIAL_CHAIN)?;
+
+    Ok(OcspTrust {
+        signers,
+        store: store.build(),
+    })
+}
+
+fn load_ocsp_signers(file: Option<&str>) -> Result<Vec<X509>> {
+    let Some(file) = file else {
+        return Ok(Vec::new());
+    };
+    let certs = X509::stack_from_pem(&load_file(file)?)
+        .with_context(|| format!("could not parse OCSP signer certificates {file:?}"))?;
+    if certs.is_empty() {
+        bail!("no certificate found in OCSP signer certificates {file:?}");
+    }
+    Ok(certs)
 }
 
 #[derive(Default)]
@@ -137,7 +182,7 @@ fn ecdsa_sign(signer_pk: &PKey<Private>, data: &[u8]) -> Result<Vec<u8>> {
         .context("ECDSA signature")
 }
 
-fn build_ocsp_request(subject: &X509, issuer: &X509) -> Result<(OcspCertId, Vec<u8>)> {
+pub(crate) fn build_ocsp_request(subject: &X509, issuer: &X509) -> Result<(OcspCertId, Vec<u8>)> {
     // Weirdness since OcspCertId is not cloneable
     let cert_id1 = OcspCertId::from_cert(MessageDigest::sha1(), subject, issuer)?;
     let cert_id2 = OcspCertId::from_cert(MessageDigest::sha1(), subject, issuer)?;
@@ -166,6 +211,7 @@ pub fn create_asl_config(
     rca: Option<String>,
     ocsp_mode: OcspMode,
     ocsp_ttl: Duration,
+    ocsp_signer_certs_file: Option<String>,
 ) -> Result<AslConfig> {
     if signer_cert_file.is_none()
         && signer_key_file.is_none()
@@ -225,11 +271,20 @@ pub fn create_asl_config(
     };
     let (cert_id, ocsp_request) =
         build_ocsp_request(&signer, &ca).context("failed to generate OCSP request")?;
+    let ocsp_trust = match ocsp_url {
+        Some(_) => Some(
+            load_ocsp_signers(ocsp_signer_certs_file.as_deref())
+                .and_then(|extra| build_ocsp_trust(&ca, extra))
+                .context("failed to build OCSP trust material")?,
+        ),
+        None => None,
+    };
     let ocsp_config = OcspConfig {
         url: ocsp_url,
         ttl: ocsp_ttl,
         cert_id: Some(cert_id),
         request: ocsp_request,
+        trust: ocsp_trust,
     };
 
     Ok(AslConfig {

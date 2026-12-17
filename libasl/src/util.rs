@@ -44,8 +44,18 @@ thread_local! {
         ])
     );
     #[cfg(not(test))]
-    pub static RNG: RefCell<rand::rngs::ThreadRng> = RefCell::new(rand::rng());
+    pub static RNG: RefCell<ServerRng> = const { RefCell::new(rand::rand_core::UnwrapErr(rand::rngs::SysRng)) };
 }
+
+/// Source of all handshake and session randomness.
+///
+/// Deliberately the operating system's generator and not `rand::rng()`: `ThreadRng` keeps its
+/// state in user space and is not reseeded on `fork`. The nginx master draws from it (ASL key
+/// generation) before forking the workers, so every worker, including each one restarted after
+/// a crash or reload, would otherwise replay the same stream. `SysRng` is stateless in user
+/// space and therefore fork-safe.
+#[cfg(not(test))]
+pub type ServerRng = rand::rand_core::UnwrapErr<rand::rngs::SysRng>;
 
 pub fn utc_now() -> u64 {
     let now = SystemTime::now();

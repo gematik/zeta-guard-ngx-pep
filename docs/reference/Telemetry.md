@@ -1,4 +1,6 @@
-# Security events
+# Telemetry Reference
+
+## Logs and Events
 
 Security events are OpenTelemetry log records that the PEP emits when it detects something
 security-relevant. A security event is identified by its **event name** (the `EventName` field
@@ -8,11 +10,14 @@ of the OTLP log record); the telemetry gateway selects and counts security event
 |------------------------|-----------------------------------------------------------------|
 | `zeta.attack_detected` | a request is rejected with an error that indicates an attack    |
 
-## Delivery
+### Delivery
 
 - Security events are exported **only** over OTLP (`OTEL_EXPORTER_OTLP_ENDPOINT`) to the
   telemetry gateway. They are never written to the console (nginx stdout / container log),
   since they carry client IP addresses and error details.
+- They are not recorded as span events either: the trace layer does not attach them to the
+  request span (`pep::request`). Other events of the request, such as the error event of a failed
+  handler, still are, with their own error text.
 - Without `OTEL_EXPORTER_OTLP_ENDPOINT`, or when the OTLP exporters fail to initialize, security
   events are not logged anywhere.
 - All security events use the tracing target `ngx_pep::security_event`, which the OTLP exporter
@@ -21,7 +26,7 @@ of the OTLP log record); the telemetry gateway selects and counts security event
   `ERROR`, so they pass any filter that does not switch the PEP's logs off entirely; a directive
   such as `ngx_pep::security_event=off` suppresses them.
 
-## `zeta.attack_detected`
+### Event `zeta.attack_detected`
 
 A_25404 (attack detection, CAPEC classification) and A_25484-03 (security KPIs). Emitted once
 per request that the PEP rejects with an error that maps to a CAPEC attack pattern (see below).
@@ -59,7 +64,7 @@ part of the event.
 The error text (`detail`, body) does not contain the request path or query; errors that
 concern the request target name only the mismatching parts (A_27260).
 
-### Errors and their CAPEC mapping
+#### Errors and their CAPEC mapping
 
 Access phase (`pep on`), see the [error reference](../book/src/errors/index.md) for the errors
 themselves:
@@ -90,7 +95,7 @@ CAPEC 272 (Protocol Manipulation). `BadRequest` also covers a request whose `For
 
 The mapping is defined in `src/capec.rs`.
 
-## Adding a security event
+### Adding a security event
 
 1. Add its event name as a constant in `src/security_event.rs` (prefix `zeta.`) and add it to
    `SECURITY_EVENTS`, which keeps it off the console.

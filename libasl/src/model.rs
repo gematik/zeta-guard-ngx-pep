@@ -329,6 +329,8 @@ pub enum AslError {
     BadRequest(#[source] anyhow::Error),
     #[error("session expired: {0} (@{1})")]
     SessionExpired(String, u64),
+    #[error("not implemented: {0}")]
+    NotImplemented(#[source] anyhow::Error),
     #[error("internal error: {0}")]
     InternalError(#[from] anyhow::Error),
 }
@@ -349,6 +351,7 @@ impl AslError {
             AslError::IllegalTracing => 403,
             AslError::BadRequest(_) => 400,
             AslError::SessionExpired(_, _) => 403,
+            AslError::NotImplemented(_) => 501,
             AslError::InternalError(_) => 500,
         }
     }
@@ -368,6 +371,7 @@ impl AslError {
             AslError::IllegalTracing => 103,
             AslError::BadRequest(_) => 101,
             AslError::SessionExpired(_, _) => 104,
+            AslError::NotImplemented(_) => 105,
             AslError::InternalError(_) => 102,
         }
     }

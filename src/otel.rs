@@ -51,15 +51,11 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer;
 use tracing_subscriber::filter::filter_fn;
-use tracing_subscriber::fmt::FmtContext;
-use tracing_subscriber::fmt::FormatEvent;
-use tracing_subscriber::fmt::FormatFields;
-use tracing_subscriber::fmt::format::Writer;
-use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 
+use crate::log_format::console_layer;
 use crate::request_ops::RequestOps;
 use crate::security_event::is_security_event;
 
@@ -467,87 +463,28 @@ fn read_cv(request: &Request, cv: *const ngx_http_complex_value_t) -> Option<Str
     }
 }
 
-/// `<time> <LEVEL> <span:name:path:> <event fields> <message>`.
-struct PepStdoutFormat;
+/// Keeps the OTEL SDK's and the gRPC export stack's own events (targets `opentelemetry*`,
+/// `tonic*`, `hyper*`, `h2*`) out of the OTEL layers.
+fn telemetry_loop_guard(meta: &tracing::Metadata<'_>) -> bool {
+    let t = meta.target();
+    !(t.starts_with("opentelemetry")
+        || t.starts_with("tonic")
+        || t.starts_with("hyper")
+        || t.starts_with("h2"))
+}
 
-impl<S, N> FormatEvent<S, N> for PepStdoutFormat
+/// The OTEL traces layer behind its filters. Security events are left out: they are exported as
+/// log records only, whereas the layer would attach them to the request span as span events
+/// (see `docs/security-events.md`).
+fn filtered_trace_layer<S, L>(layer: L, trace_filter: EnvFilter) -> impl Layer<S>
 where
     S: tracing::Subscriber + for<'a> LookupSpan<'a>,
-    N: for<'a> FormatFields<'a> + 'static,
+    L: Layer<S>,
 {
-    fn format_event(
-        &self,
-        ctx: &FmtContext<'_, S, N>,
-        mut writer: Writer<'_>,
-        event: &tracing::Event<'_>,
-    ) -> std::fmt::Result {
-        SystemTime.format_time(&mut writer)?;
-        write!(writer, " {:>5} ", event.metadata().level())?;
-
-        // full span name path, root → leaf, names only (no span fields)
-        if let Some(scope) = ctx.event_scope() {
-            for span in scope.from_root() {
-                write!(writer, "{}:", span.name())?;
-            }
-            write!(writer, " ")?;
-        }
-
-        let mut visitor = FieldsThenMessage::default();
-        event.record(&mut visitor);
-        visitor.write(&mut writer)?;
-
-        writeln!(writer)
-    }
-}
-
-/// Field visitor that buffers the special `message` field and emits it *after*
-/// the other fields, yielding `field=value … message`.
-#[derive(Default)]
-struct FieldsThenMessage {
-    fields: String,
-    message: Option<String>,
-}
-
-impl tracing::field::Visit for FieldsThenMessage {
-    // The typed `record_*` methods default to forwarding here, so this catches
-    // every field. `message` is recorded as `fmt::Arguments`, whose Debug is the
-    // plain rendered text (no quotes); other values keep their Debug form, so
-    // string fields stay quoted (e.g. `etag="…"`) exactly as before.
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        use std::fmt::Write as _;
-        if field.name() == "message" {
-            self.message = Some(format!("{value:?}"));
-        } else {
-            let _ = write!(self.fields, "{}={:?} ", field.name(), value);
-        }
-    }
-}
-
-impl FieldsThenMessage {
-    fn write(&self, writer: &mut Writer<'_>) -> std::fmt::Result {
-        let fields = self.fields.trim_end();
-        write!(writer, "{fields}")?;
-        if let Some(msg) = &self.message {
-            if !fields.is_empty() {
-                write!(writer, " ")?;
-            }
-            write!(writer, "{msg}")?;
-        }
-        Ok(())
-    }
-}
-
-/// Console (stdout) log layer in `PepStdoutFormat`. Security events are left out: they are
-/// exported to the telemetry gateway only (see `docs/security-events.md`).
-fn console_layer<S, W>(writer: W) -> impl Layer<S>
-where
-    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
-    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
-{
-    tracing_subscriber::fmt::layer()
-        .with_writer(writer)
-        .event_format(PepStdoutFormat)
+    layer
+        .with_filter(filter_fn(telemetry_loop_guard))
         .with_filter(filter_fn(|meta| !is_security_event(meta)))
+        .with_filter(trace_filter)
 }
 
 /// Per-worker exit: flush in-flight spans and log records, tear down the OTLP
@@ -677,24 +614,13 @@ pub fn install() {
             // via the console layer. Same treatment for the gRPC export stack
             // (tonic/hyper/h2): its events during export would otherwise
             // generate telemetry-about-telemetry.
-            let telemetry_loop_guard = |meta: &tracing::Metadata<'_>| {
-                let t = meta.target();
-                !(t.starts_with("opentelemetry")
-                    || t.starts_with("tonic")
-                    || t.starts_with("hyper")
-                    || t.starts_with("h2"))
-            };
             // Both OTEL layers are innermost (first `.with()`s). The traces
             // layer's `S` must be `Registry`; the logs bridge can wrap anything.
             // The filter+fmt above gate both.
             let trace_filter =
                 EnvFilter::try_from_env("RUST_TRACE").unwrap_or(EnvFilter::new("info"));
             let _ = tracing_subscriber::registry()
-                .with(
-                    trace_layer
-                        .with_filter(filter_fn(telemetry_loop_guard))
-                        .with_filter(trace_filter),
-                )
+                .with(filtered_trace_layer(trace_layer, trace_filter))
                 .with(
                     log_layer
                         .with_filter(filter_fn(telemetry_loop_guard))
@@ -792,124 +718,60 @@ mod origin_only_tests {
 }
 
 #[cfg(test)]
-mod stdout_fmt_tests {
-    use super::PepStdoutFormat;
-    use std::sync::{Arc, Mutex};
-    use tracing_subscriber::fmt::MakeWriter;
-
-    #[derive(Clone, Default)]
-    struct BufWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for BufWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for BufWriter {
-        type Writer = BufWriter;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    // `<time> <LEVEL> <span:path:> <fields> <message>`: full span-name path,
-    // no per-span field dumps, event fields kept, message last.
-    #[test]
-    fn formats_path_fields_then_message() {
-        let buf = BufWriter::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buf.clone())
-            .event_format(PepStdoutFormat)
-            .finish();
-
-        tracing::subscriber::with_default(subscriber, || {
-            let outer = tracing::info_span!("pep_handler", http.method = "GET");
-            let _o = outer.enter();
-            let inner = tracing::info_span!("refresh_popp", force = true);
-            let _i = inner.enter();
-            tracing::info!(meta = "@x", etag = "abc", "JWKS refreshed");
-        });
-
-        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        let line = out.trim_end();
-
-        // span name path present, root → leaf
-        assert!(
-            line.contains("pep_handler:refresh_popp:"),
-            "path missing: {line}"
-        );
-        // span FIELDS must not leak onto stdout
-        assert!(!line.contains("force="), "span field leaked: {line}");
-        assert!(!line.contains("http.method"), "span field leaked: {line}");
-        // event fields kept, strings stay quoted
-        assert!(line.contains(r#"meta="@x""#), "event field missing: {line}");
-        assert!(
-            line.contains(r#"etag="abc""#),
-            "event field missing: {line}"
-        );
-        // message rendered last, unquoted
-        assert!(
-            line.ends_with("JWKS refreshed"),
-            "message not last/clean: {line}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod console_layer_tests {
-    use std::io;
+mod trace_layer_tests {
     use std::sync::{Arc, Mutex};
 
+    use opentelemetry_sdk::error::OTelSdkResult;
+    use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanExporter};
+    use tracing::subscriber::with_default;
+    use tracing_subscriber::EnvFilter;
     use tracing_subscriber::layer::SubscriberExt;
 
-    use super::console_layer;
+    use super::filtered_trace_layer;
     use crate::security_event::ATTACK_DETECTED;
 
-    #[derive(Clone, Default)]
-    struct Buffer(Arc<Mutex<Vec<u8>>>);
+    #[derive(Clone, Debug, Default)]
+    struct Collect(Arc<Mutex<Vec<SpanData>>>);
 
-    impl io::Write for Buffer {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
+    impl SpanExporter for Collect {
+        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+            self.0.lock().unwrap().extend(batch);
             Ok(())
         }
     }
 
     #[test]
-    fn security_events_are_not_written_to_the_console() {
-        let buffer = Buffer::default();
-        let writer = buffer.clone();
-        let subscriber = tracing_subscriber::registry().with(console_layer(move || writer.clone()));
+    fn security_events_are_not_span_events() {
+        use opentelemetry::trace::TracerProvider;
 
-        tracing::subscriber::with_default(subscriber, || {
-            let _span = tracing::info_span!("request").entered();
+        let spans = Collect::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(spans.clone())
+            .build();
+        let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("test"));
+        let subscriber = tracing_subscriber::registry()
+            .with(filtered_trace_layer(layer, EnvFilter::new("info")));
+
+        with_default(subscriber, || {
+            let _span = tracing::info_span!("pep::request").entered();
             tracing::error!(
                 name: ATTACK_DETECTED,
                 {
-                    attackDetection.capecId = 115,
                     attackDetection.clientIP = "198.51.100.9",
-                    user.roles = "Unbekannt",
+                    attackDetection.detail = "boom",
                 },
-                "possible attack detected: AccessToken"
+                "possible attack detected: boom"
             );
             tracing::error!(error = "boom", "ordinary error");
         });
+        provider.force_flush().unwrap();
 
-        let out = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-        assert!(!out.contains("possible attack detected"), "{out}");
-        assert!(!out.contains("198.51.100.9"), "{out}");
-        assert!(
-            out.contains("request: error=\"boom\" ordinary error"),
-            "{out}"
-        );
+        let spans = spans.0.lock().unwrap();
+        let request = spans.iter().find(|s| s.name == "pep::request").unwrap();
+        let events = format!("{:?}", request.events.events);
+        assert!(!events.contains("attackDetection"), "{events}");
+        assert!(!events.contains("198.51.100.9"), "{events}");
+        // other events still reach the trace
+        assert!(events.contains("ordinary error"), "{events}");
     }
 }

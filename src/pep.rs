@@ -229,7 +229,7 @@ fn popp_to_verify(
     }
 }
 
-#[instrument(level = "debug", skip(popp), err)]
+#[instrument(level = "debug", skip(popp, access_token_sub), err)]
 async fn verify_popp(
     location_config: &LocationConfig,
     access_token_sub: &str,
@@ -311,10 +311,7 @@ async fn verify_popp(
         .to_string();
 
     if access_token_sub != actor_id {
-        return Err(ZetaError::PoPPInvalidActor {
-            access_token_sub: access_token_sub.to_string(),
-            actor_id,
-        });
+        return Err(ZetaError::PoPPInvalidActor);
     }
 
     Ok(token_data)
@@ -918,6 +915,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    #[serial] // jwk cache: the `request_mock` fixture resets it
     async fn test_missing_auth_header(#[future(awt)] mut request_mock: RequestMock) {
         request_mock
             .request
@@ -1514,7 +1512,7 @@ mod tests {
 
         // actorId must still match access_token_sub
         let result = verify_popp(&request_mock.lcfg, "other", &popp, now, None).await;
-        assert!(matches!(result, Err(ZetaError::PoPPInvalidActor { .. })));
+        assert!(matches!(result, Err(ZetaError::PoPPInvalidActor)));
 
         // missing actorId → PoPP error (403), not Internal (500)
         let mut header = Header::new(Algorithm::ES256);
@@ -1525,6 +1523,33 @@ mod tests {
             matches!(result, Err(ZetaError::PoPP(_))),
             "missing actorId, got {result:?}"
         );
+    }
+
+    // A_25744: the identifiers of a PoPP actorId mismatch appear neither in the error text nor in
+    // the response to the client.
+    #[rstest]
+    #[tokio::test]
+    #[serial] // jwk cache
+    async fn popp_actor_mismatch_carries_no_identifiers(#[future(awt)] request_mock: RequestMock) {
+        let jwk = Jwk::from_encoding_key(&EC_PRIVATE_KEY, Algorithm::ES256).expect("jwk");
+        with_jwk_cache_mock(|mock| {
+            let jwk = jwk.clone();
+            mock.expect_get_jwk_popp()
+                .returning(move |_, _| Ok(jwk.clone()));
+        })
+        .await;
+
+        let now = utc_epoch(2026, 6, 15) as u64;
+        let popp = make_popp_jwt(now as i64, "MARKER-ACTOR-X9");
+        let err = verify_popp(&request_mock.lcfg, "MARKER-SUB-Y7", &popp, now, None)
+            .await
+            .expect_err("mismatch");
+        assert!(matches!(err, ZetaError::PoPPInvalidActor));
+
+        // `error_description` of the response is `err.to_string()`.
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains("MARKER"), "identifier leaked: {text}");
+        }
     }
 
     #[rstest]

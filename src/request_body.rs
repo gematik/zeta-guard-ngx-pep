@@ -42,7 +42,14 @@ pub async fn read_request_body(
 ) -> Result<std::result::Result<Vec<u8>, HTTPStatus>> {
     let bufs = match read_client_request_body(request) {
         Ok(bufs) => bufs,
-        Err(status) => return Ok(Err(status)),
+        Err(status) => {
+            // The body was not read to its end, and nginx counts it as being read, so it can no
+            // longer be discarded. Whatever the caller answers, the connection must not be
+            // reused: the rest of the body would be parsed as the next request (RFC 9112 §9.3).
+            // nginx's lingering close drains it instead.
+            request.as_mut().set_keepalive(0);
+            return Ok(Err(status));
+        }
     }
     .await;
 

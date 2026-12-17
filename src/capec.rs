@@ -64,7 +64,7 @@ pub fn zeta_capec(err: &ZetaError) -> Option<Capec> {
         ZetaError::DPoP(_) => Some(Capec::UseOfKnownDomainCredentials),
         ZetaError::PoPP(_) => Some(Capec::PrivilegeEscalation),
         ZetaError::PoPPMissing => Some(Capec::AuthenticationBypass),
-        ZetaError::PoPPInvalidActor { .. } => Some(Capec::ExploitationOfTrustedIdentifiers),
+        ZetaError::PoPPInvalidActor => Some(Capec::ExploitationOfTrustedIdentifiers),
         ZetaError::ImpossibleTravel(_) => Some(Capec::UseOfKnownDomainCredentials),
         ZetaError::RevokedSession => Some(Capec::UseOfKnownDomainCredentials),
         ZetaError::Proxy(_) => None,
@@ -89,6 +89,7 @@ pub fn asl_capec(err: &AslError) -> Option<Capec> {
         AslError::BadRequest(_) => Some(Capec::ProtocolManipulation),
         AslError::VerificationError => None,
         AslError::SessionExpired(_, _) => None,
+        AslError::NotImplemented(_) => None,
         AslError::InternalError(_) => None,
     }
 }

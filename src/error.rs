@@ -37,6 +37,14 @@ pub type ZetaResult<T> = Result<T, ZetaError>;
 
 // When adding a variant, make sure there is an entry in `../book/src/errors/$name.md`, e.g.
 // `../book/src/errors/AccessToken.md`, as the error Response will automatically link to that.
+//
+// The text of an error reaches the client (`error_description`), stdout, the OTLP logs and the
+// traces (`#[instrument(err)]`), and the attack-detection event (`attackDetection.detail`).
+// A_25744: it must not name personal identifiers (Telematik-ID, KVNR, client IP, session id,
+// birthdate). Reviewed: the texts carry values of the request such as the `typ`, `alg`, `kid`
+// and thumbprint of a token, audiences, the `htm` of a DPoP proof, the host and the ASL
+// connection id; none of them is a personal identifier. When adding a variant or a text, keep
+// it that way, see `PoPPInvalidActor`.
 #[derive(Error, Debug, AsRefStr)]
 pub enum ZetaError {
     #[error("access token error: {0}")]
@@ -49,11 +57,10 @@ pub enum ZetaError {
     PoPP(#[source] anyhow::Error),
     #[error("PoPP header missing")]
     PoPPMissing,
-    #[error("PoPP actorId mismatch: want {access_token_sub}, got {actor_id}")]
-    PoPPInvalidActor {
-        access_token_sub: String,
-        actor_id: String,
-    },
+    // No values: `sub` and `actorId` are Telematik-IDs or KVNRs, and the text goes to the client
+    // and into the security event.
+    #[error("PoPP actorId mismatch")]
+    PoPPInvalidActor,
     #[error("Impossible Travel: {0}")]
     ImpossibleTravel(#[source] anyhow::Error),
     #[error("Revoked Session")]
@@ -93,7 +100,7 @@ impl ZetaError {
             Self::DPoP(_) => 401,
             Self::PoPP(_) => 403,
             Self::PoPPMissing => 400,
-            Self::PoPPInvalidActor { .. } => 403,
+            Self::PoPPInvalidActor => 403,
             Self::ImpossibleTravel(_) => 401,
             Self::RevokedSession => 401,
             Self::Proxy(_) => 500,
@@ -111,7 +118,7 @@ impl ZetaError {
     // A_29851: PEP errors with any other status (400, 500, …) must not carry the header.
     fn carries_error_origin(&self) -> bool {
         let addressed_to_client = match self {
-            Self::PoPP(_) | Self::PoPPMissing | Self::PoPPInvalidActor { .. } => false,
+            Self::PoPP(_) | Self::PoPPMissing | Self::PoPPInvalidActor => false,
             Self::AccessToken(_)
             | Self::AccessTokenInvalid(_)
             | Self::DPoP(_)
@@ -231,10 +238,7 @@ mod tests {
         let variants: Vec<ZetaError> = vec![
             ZetaError::PoPP(anyhow!("invalid")),
             ZetaError::PoPPMissing,
-            ZetaError::PoPPInvalidActor {
-                access_token_sub: "a".into(),
-                actor_id: "b".into(),
-            },
+            ZetaError::PoPPInvalidActor,
             ZetaError::Proxy(anyhow!("upstream died")),
             ZetaError::ProxyHeadersMissing,
             ZetaError::Internal(anyhow!("oops")),

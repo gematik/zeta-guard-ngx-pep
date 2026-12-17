@@ -484,7 +484,7 @@ controller:
 
 Attack detection and other security events are OpenTelemetry log records with an event name
 (e.g. `zeta.attack_detected`), exported to the telemetry gateway only, never to the console.
-Their format is documented in [docs/security-events.md](docs/security-events.md).
+Their format is documented in [docs/reference/Telemetry.md](docs/reference/Telemetry.md).
 
 ## License
 

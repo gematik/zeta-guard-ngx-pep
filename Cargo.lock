@@ -147,11 +147,12 @@ checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
 name = "asl"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "hex",
+ "libc",
  "libcrux-aead",
  "libcrux-ecdsa",
  "libcrux-hkdf",
@@ -1903,7 +1904,7 @@ dependencies = [
 
 [[package]]
 name = "hsm_sim"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -2646,7 +2647,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
 name = "load_dispenser"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "anyhow",
  "async-walkdir",
@@ -2810,9 +2811,9 @@ dependencies = [
 
 [[package]]
 name = "ngx-tickle"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee9cca49a7807b4b1415f8ab380eeac2ce3ce276668c5949223854a9a0745ccd"
+checksum = "3a1988062781182edda9c3c996e25e88fefc2a339d5be2a1c91d7ab5c0848d66"
 dependencies = [
  "anyhow",
  "async-task",
@@ -2821,13 +2822,11 @@ dependencies = [
  "libc",
  "nginx-sys",
  "ngx",
- "serde",
- "tinytemplate",
 ]
 
 [[package]]
 name = "ngx_pep"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "ambassador",
  "anyhow",
@@ -3225,7 +3224,7 @@ dependencies = [
 
 [[package]]
 name = "ossl_hsm"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -3839,7 +3838,7 @@ dependencies = [
 
 [[package]]
 name = "purl"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "anyhow",
  "argp",

@@ -31,7 +31,8 @@ use asl::{
     initiate_handshake,
 };
 use async_compat::CompatExt;
-use http::Method;
+use http::header::{CONNECTION, CONTENT_LENGTH};
+use http::{Method, StatusCode};
 use nginx_sys::ngx_cycle;
 use ngx::core::Status;
 use ngx::http::{HTTPStatus, HttpModuleLocationConf, HttpModuleMainConf, Request};
@@ -212,6 +213,28 @@ async fn handle_subrequest(
     let method = Method::from_bytes(method.as_bytes())
         .context("unparseable method")
         .map_err(AslError::BadRequest)?;
+    // The body is relayed as the bytes after the inner head: not decoded, and framed by their
+    // actual length. An inner request that announces anything else is refused. Forwarded, a
+    // length the body does not have would move the point where nginx sees the next request
+    // begin on the pooled loopback connection: HTTP request smuggling (CWE-444).
+    for header in inner_request.headers.iter() {
+        if header.name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(AslError::NotImplemented(anyhow!(
+                "inner request with Transfer-Encoding"
+            )));
+        }
+        if header.name.eq_ignore_ascii_case("content-length") {
+            let announced = str::from_utf8(header.value)
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok());
+            if announced != Some(body.len()) {
+                return Err(AslError::BadRequest(anyhow!(
+                    "inner request Content-Length does not match its body"
+                )));
+            }
+        }
+    }
+
     let client = ASL_CLIENT
         .get()
         .ok_or_else(|| anyhow!("ASL_CLIENT not initialized"))?;
@@ -224,6 +247,7 @@ async fn handle_subrequest(
     let url = join_path(Url::parse(url).context("unparseable base url")?, path)
         .map_err(|err| AslError::BadRequest(anyhow!("error resolving request target: {err}")))?;
 
+    let is_head = method == Method::HEAD;
     let (mut subrequest, span) =
         traced_outbound!(client, method, url, "inner_request", redact_path);
 
@@ -248,11 +272,12 @@ async fn handle_subrequest(
             // The client-chosen inner Host must not steer the loopback hop (e.g. nginx builds a
             // directory redirect's Location from it); it is pinned to the outer Host below.
             "host" => {}
-            // The relay frames the loopback request from the body it sends (below). A copied
-            // length or encoding announces bytes that never follow, and nginx then takes them
-            // from the next request on this pooled connection — HTTP request smuggling (CWE-444).
-            // hyper keeps a caller-set Content-Length even when the body is empty.
-            "content-length" | "transfer-encoding" => {}
+            // stated by the HTTP client, from the body it sends
+            "content-length" => {}
+            // Hop-by-hop: these describe the client's connection, not the loopback one. A copied
+            // `Connection: close` would discard the pooled connection after every request.
+            "connection" | "keep-alive" | "proxy-connection" | "te" | "trailer" | "upgrade"
+            | "expect" => {}
             _ => subrequest = subrequest.header(header.name, header.value),
         };
     }
@@ -288,15 +313,46 @@ async fn handle_subrequest(
     let status_code = status.as_u16();
     let reason = status.canonical_reason().unwrap_or("Unknown");
 
+    // The loopback hop's framing ends here: the body below is complete and already decoded, so
+    // its length is stated anew and hop-by-hop headers (RFC 9110 §7.6.1) are not passed on.
+    let nominated: Vec<String> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .collect();
+    // RFC 9110 §8.6: no body follows, and a Content-Length is the one a body would have had
+    let bodiless = is_head
+        || status == StatusCode::NOT_MODIFIED
+        || status == StatusCode::NO_CONTENT
+        || status.is_informational();
+
     // status
     response_bytes.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", status_code, reason).as_bytes());
     // headers
     for (name, value) in headers.iter() {
+        let hop_by_hop = matches!(
+            name.as_str(),
+            "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+        ) || nominated.iter().any(|nominee| nominee == name.as_str());
+        if hop_by_hop || (name == CONTENT_LENGTH && !bodiless) {
+            continue;
+        }
         // bytes; not necessarily utf-8
         response_bytes.extend_from_slice(name.as_str().as_bytes());
         response_bytes.extend_from_slice(b": ");
         response_bytes.extend_from_slice(value.as_bytes());
         response_bytes.extend_from_slice(b"\r\n");
+    }
+    if !bodiless {
+        response_bytes.extend_from_slice(format!("content-length: {}\r\n", bytes.len()).as_bytes());
     }
     // end of headers
     response_bytes.extend_from_slice(b"\r\n");
@@ -353,16 +409,6 @@ async fn asl_handler(request: &mut Request) -> ZetaAslResult<Response> {
     let path = path.strip_suffix("/").unwrap_or(&path);
 
     let is_cert_data = path.starts_with("/CertData.");
-    if is_cert_data || request.method() != "POST" {
-        // These paths and methods answer without reading a body. Left unread, nginx parses it as
-        // the next request on this (pooled) connection — HTTP request smuggling (CWE-444);
-        // RFC 9112 §9.3 requires either reading the whole body or closing the connection.
-        if !request.discard_request_body().is_ok() {
-            return Err(AslError::BadRequest(anyhow!(
-                "request body could not be discarded"
-            )));
-        }
-    }
     if is_cert_data {
         return handle_cert_data(request, path.to_string());
     }
@@ -374,12 +420,6 @@ async fn asl_handler(request: &mut Request) -> ZetaAslResult<Response> {
         Ok(body) => body,
         Err(status) => {
             error!(status=%status.0, "client body read failed");
-            // The body wasn't fully read (that's what failed), so its unread remainder would be
-            // parsed as the next request on this connection unless it's closed — same risk as
-            // above. We answer with the read failure's own status, as before, but force the
-            // connection closed: nginx's lingering_close (on by default) then drains and
-            // discards whatever is still on the wire instead of leaving it for the next request.
-            request.as_mut().set_keepalive(0);
             return Ok(Response::new(status));
         }
     };

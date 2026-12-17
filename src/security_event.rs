@@ -24,7 +24,7 @@
 
 //! Security events: OpenTelemetry log records identified by their event name. They are exported
 //! to the telemetry gateway only and never written to the console, see
-//! `docs/security-events.md`.
+//! `docs/reference/Telemetry.md`.
 
 use std::fmt::Display;
 
@@ -33,6 +33,7 @@ use tracing::error;
 
 use crate::ModuleCtx;
 use crate::capec::Capec;
+use crate::log_format::escape_control;
 use crate::request_ops::RequestOps;
 
 /// Event name of the attack-detection log record (A_25404, A_25484-03).
@@ -63,6 +64,10 @@ pub fn attack_detected(
     let capec_id = capec.id();
     let capec_name = capec.name();
     let client_ip = request.get_client_ip();
+    // The error text can carry client values such as the `typ` of a DPoP proof; the OTLP export
+    // has no formatter of its own, so escape it here.
+    let err = err.to_string();
+    let err = escape_control(&err);
     error!(
         name: ATTACK_DETECTED,
         target: TARGET,

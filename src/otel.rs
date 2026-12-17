@@ -51,15 +51,10 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer;
 use tracing_subscriber::filter::filter_fn;
-use tracing_subscriber::fmt::FmtContext;
-use tracing_subscriber::fmt::FormatEvent;
-use tracing_subscriber::fmt::FormatFields;
-use tracing_subscriber::fmt::format::Writer;
-use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
 use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 
+use crate::log_format::PepStdoutFormat;
 use crate::request_ops::RequestOps;
 
 static PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
@@ -436,76 +431,6 @@ fn read_cv(request: &Request, cv: *const ngx_http_complex_value_t) -> Option<Str
     }
 }
 
-/// `<time> <LEVEL> <span:name:path:> <event fields> <message>`.
-struct PepStdoutFormat;
-
-impl<S, N> FormatEvent<S, N> for PepStdoutFormat
-where
-    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
-    N: for<'a> FormatFields<'a> + 'static,
-{
-    fn format_event(
-        &self,
-        ctx: &FmtContext<'_, S, N>,
-        mut writer: Writer<'_>,
-        event: &tracing::Event<'_>,
-    ) -> std::fmt::Result {
-        SystemTime.format_time(&mut writer)?;
-        write!(writer, " {:>5} ", event.metadata().level())?;
-
-        // full span name path, root → leaf, names only (no span fields)
-        if let Some(scope) = ctx.event_scope() {
-            for span in scope.from_root() {
-                write!(writer, "{}:", span.name())?;
-            }
-            write!(writer, " ")?;
-        }
-
-        let mut visitor = FieldsThenMessage::default();
-        event.record(&mut visitor);
-        visitor.write(&mut writer)?;
-
-        writeln!(writer)
-    }
-}
-
-/// Field visitor that buffers the special `message` field and emits it *after*
-/// the other fields, yielding `field=value … message`.
-#[derive(Default)]
-struct FieldsThenMessage {
-    fields: String,
-    message: Option<String>,
-}
-
-impl tracing::field::Visit for FieldsThenMessage {
-    // The typed `record_*` methods default to forwarding here, so this catches
-    // every field. `message` is recorded as `fmt::Arguments`, whose Debug is the
-    // plain rendered text (no quotes); other values keep their Debug form, so
-    // string fields stay quoted (e.g. `etag="…"`) exactly as before.
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        use std::fmt::Write as _;
-        if field.name() == "message" {
-            self.message = Some(format!("{value:?}"));
-        } else {
-            let _ = write!(self.fields, "{}={:?} ", field.name(), value);
-        }
-    }
-}
-
-impl FieldsThenMessage {
-    fn write(&self, writer: &mut Writer<'_>) -> std::fmt::Result {
-        let fields = self.fields.trim_end();
-        write!(writer, "{fields}")?;
-        if let Some(msg) = &self.message {
-            if !fields.is_empty() {
-                write!(writer, " ")?;
-            }
-            write!(writer, "{msg}")?;
-        }
-        Ok(())
-    }
-}
-
 /// Per-worker exit: flush in-flight spans and log records, tear down the OTLP
 /// exporters. Both providers' `shutdown` are sync with built-in 5s timeouts
 /// that propagate to their respective `BatchProcessor`s, so worst case this
@@ -683,74 +608,5 @@ pub fn install() {
 
             tracing::error!(error = %err, endpoint = ?env::var("OTEL_EXPORTER_OTLP_ENDPOINT"), "OTLP exporter init failed");
         }
-    }
-}
-
-#[cfg(test)]
-mod stdout_fmt_tests {
-    use super::PepStdoutFormat;
-    use std::sync::{Arc, Mutex};
-    use tracing_subscriber::fmt::MakeWriter;
-
-    #[derive(Clone, Default)]
-    struct BufWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for BufWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for BufWriter {
-        type Writer = BufWriter;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    // `<time> <LEVEL> <span:path:> <fields> <message>`: full span-name path,
-    // no per-span field dumps, event fields kept, message last.
-    #[test]
-    fn formats_path_fields_then_message() {
-        let buf = BufWriter::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buf.clone())
-            .event_format(PepStdoutFormat)
-            .finish();
-
-        tracing::subscriber::with_default(subscriber, || {
-            let outer = tracing::info_span!("pep_handler", http.method = "GET");
-            let _o = outer.enter();
-            let inner = tracing::info_span!("refresh_popp", force = true);
-            let _i = inner.enter();
-            tracing::info!(meta = "@x", etag = "abc", "JWKS refreshed");
-        });
-
-        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        let line = out.trim_end();
-
-        // span name path present, root → leaf
-        assert!(
-            line.contains("pep_handler:refresh_popp:"),
-            "path missing: {line}"
-        );
-        // span FIELDS must not leak onto stdout
-        assert!(!line.contains("force="), "span field leaked: {line}");
-        assert!(!line.contains("http.method"), "span field leaked: {line}");
-        // event fields kept, strings stay quoted
-        assert!(line.contains(r#"meta="@x""#), "event field missing: {line}");
-        assert!(
-            line.contains(r#"etag="abc""#),
-            "event field missing: {line}"
-        );
-        // message rendered last, unquoted
-        assert!(
-            line.ends_with("JWKS refreshed"),
-            "message not last/clean: {line}"
-        );
     }
 }

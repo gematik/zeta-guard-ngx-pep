@@ -185,6 +185,22 @@ impl Curve {
         }
     }
 
+    /// Length of one signature component (r or s) in an IEEE P1363
+    /// signature: the byte length of the curve's field.
+    pub fn field_len(self) -> usize {
+        (self.bits() as usize).div_ceil(8)
+    }
+
+    pub fn nid(self) -> openssl::nid::Nid {
+        match self {
+            Self::P256 => openssl::nid::Nid::X9_62_PRIME256V1,
+            Self::P384 => openssl::nid::Nid::SECP384R1,
+            Self::BrainpoolP256 => openssl::nid::Nid::BRAINPOOL_P256R1,
+            Self::BrainpoolP384 => openssl::nid::Nid::BRAINPOOL_P384R1,
+            Self::BrainpoolP512 => openssl::nid::Nid::BRAINPOOL_P512R1,
+        }
+    }
+
     pub fn group_cstr(self) -> &'static CStr {
         match self {
             Self::P256 => c"prime256v1",
@@ -584,11 +600,60 @@ unsafe extern "C" fn signature_digest_sign_init(
     1
 }
 
+/// Convert the HSM proxy's IEEE P1363 signature (raw r|s) to ASN.1 DER.
+///
+/// The proxy's answer is untrusted input: it must be exactly two field-sized
+/// components, each in 1..n-1 for the curve order n. Anything else is not a
+/// valid signature and could yield a DER longer than `max_sig_der_len`, the
+/// buffer size OpenSSL allocated from our size answer.
+fn p1363_to_der(curve: Curve, p1363: &[u8]) -> Result<Vec<u8>, String> {
+    let field_len = curve.field_len();
+    if p1363.len() != 2 * field_len {
+        return Err(format!(
+            "{} bytes, expected {} for {:?}",
+            p1363.len(),
+            2 * field_len,
+            curve
+        ));
+    }
+
+    let group =
+        openssl::ec::EcGroup::from_curve_name(curve.nid()).map_err(|e| format!("EcGroup: {e}"))?;
+    let mut ctx = openssl::bn::BigNumContext::new().map_err(|e| format!("BN_CTX: {e}"))?;
+    let mut order = openssl::bn::BigNum::new().map_err(|e| format!("BigNum: {e}"))?;
+    group
+        .order(&mut order, &mut ctx)
+        .map_err(|e| format!("curve order: {e}"))?;
+
+    let (r, s) = p1363.split_at(field_len);
+    let r = openssl::bn::BigNum::from_slice(r).map_err(|e| format!("r: {e}"))?;
+    let s = openssl::bn::BigNum::from_slice(s).map_err(|e| format!("s: {e}"))?;
+    for (name, v) in [("r", &r), ("s", &s)] {
+        if v.num_bits() == 0 || v.ucmp(&order) != std::cmp::Ordering::Less {
+            return Err(format!("{name} is not in 1..n-1"));
+        }
+    }
+
+    let der = openssl::ecdsa::EcdsaSig::from_private_components(r, s)
+        .map_err(|e| format!("EcdsaSig: {e}"))?
+        .to_der()
+        .map_err(|e| format!("to_der: {e}"))?;
+    if der.len() > curve.max_sig_der_len() {
+        return Err(format!(
+            "DER of {} bytes exceeds {} for {:?}",
+            der.len(),
+            curve.max_sig_der_len(),
+            curve
+        ));
+    }
+    Ok(der)
+}
+
 unsafe extern "C" fn signature_digest_sign(
     ctx: *mut libc::c_void,
     sig: *mut libc::c_uchar,
     siglen: *mut libc::size_t,
-    _sigsize: libc::size_t,
+    sigsize: libc::size_t,
     tbs: *const libc::c_uchar,
     tbslen: libc::size_t,
 ) -> libc::c_int {
@@ -628,32 +693,23 @@ unsafe extern "C" fn signature_digest_sign(
     };
 
     // Convert IEEE P1363 (raw R|S) to ASN.1 DER for TLS
-    let component_len = p1363.len() / 2;
-    let r = openssl::bn::BigNum::from_slice(&p1363[..component_len]);
-    let s = openssl::bn::BigNum::from_slice(&p1363[component_len..]);
-    let (r, s) = match (r, s) {
-        (Ok(r), Ok(s)) => (r, s),
-        _ => {
-            eprintln!("[ossl_hsm] P1363 parse error");
-            return 0;
-        }
-    };
-
-    let ecdsa_sig = match openssl::ecdsa::EcdsaSig::from_private_components(r, s) {
-        Ok(sig) => sig,
-        Err(e) => {
-            eprintln!("[ossl_hsm] EcdsaSig: {}", e);
-            return 0;
-        }
-    };
-
-    let der = match ecdsa_sig.to_der() {
+    let der = match p1363_to_der(curve, &p1363) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("[ossl_hsm] to_der: {}", e);
+            eprintln!("[ossl_hsm] HSM proxy signature rejected: {}", e);
             return 0;
         }
     };
+    // OpenSSL sized `sig` from our size answer and passes that size here;
+    // never write past it, whatever the proxy returned.
+    if der.len() > sigsize {
+        eprintln!(
+            "[ossl_hsm] signature of {} bytes does not fit the {} byte buffer",
+            der.len(),
+            sigsize
+        );
+        return 0;
+    }
 
     eprintln!(
         "[ossl_hsm] Signed via gRPC, key_id={}, curve={:?}, digest={}, {} bytes DER",
@@ -944,4 +1000,97 @@ pub fn init_algorithms() {
         ]);
         AlgPtr(Box::into_raw(algs) as *const _)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CURVES: [Curve; 5] = [
+        Curve::P256,
+        Curve::P384,
+        Curve::BrainpoolP256,
+        Curve::BrainpoolP384,
+        Curve::BrainpoolP512,
+    ];
+
+    fn order(curve: Curve) -> Vec<u8> {
+        let group = openssl::ec::EcGroup::from_curve_name(curve.nid()).unwrap();
+        let mut ctx = openssl::bn::BigNumContext::new().unwrap();
+        let mut n = openssl::bn::BigNum::new().unwrap();
+        group.order(&mut n, &mut ctx).unwrap();
+        n.to_vec_padded(curve.field_len() as i32).unwrap()
+    }
+
+    /// n - 1: the largest valid component, so the longest DER encoding.
+    fn order_minus_one(curve: Curve) -> Vec<u8> {
+        let mut v = order(curve);
+        *v.last_mut().unwrap() -= 1; // no curve order ends in 0x00
+        v
+    }
+
+    #[test]
+    fn real_signature_converts() {
+        for curve in CURVES {
+            let group = openssl::ec::EcGroup::from_curve_name(curve.nid()).unwrap();
+            let key = openssl::ec::EcKey::generate(&group).unwrap();
+            let digest = [0x5a; 32];
+            let sig = openssl::ecdsa::EcdsaSig::sign(&digest, &key).unwrap();
+            let len = curve.field_len() as i32;
+            let mut p1363 = sig.r().to_vec_padded(len).unwrap();
+            p1363.extend(sig.s().to_vec_padded(len).unwrap());
+
+            let der = p1363_to_der(curve, &p1363).unwrap();
+            let back = openssl::ecdsa::EcdsaSig::from_der(&der).unwrap();
+            assert!(back.verify(&digest, &key).unwrap(), "{curve:?}");
+        }
+    }
+
+    #[test]
+    fn largest_components_fit_the_buffer() {
+        for curve in CURVES {
+            let mut p1363 = order_minus_one(curve);
+            p1363.extend(order_minus_one(curve));
+            let der = p1363_to_der(curve, &p1363).unwrap();
+            assert!(der.len() <= curve.max_sig_der_len(), "{curve:?}");
+        }
+    }
+
+    #[test]
+    fn wrong_length_is_refused() {
+        for curve in CURVES {
+            let n = 2 * curve.field_len();
+            for len in [0, 1, n - 1, n + 1, 2 * n, 1024] {
+                assert!(
+                    p1363_to_der(curve, &vec![0x01; len]).is_err(),
+                    "{curve:?} len {len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn component_out_of_range_is_refused() {
+        for curve in CURVES {
+            let one = {
+                let mut v = vec![0u8; curve.field_len()];
+                *v.last_mut().unwrap() = 1;
+                v
+            };
+            let zero = vec![0u8; curve.field_len()];
+            let ff = vec![0xff; curve.field_len()];
+            for (r, s) in [
+                (&zero, &one),
+                (&one, &zero),
+                (&order(curve), &one),
+                (&one, &order(curve)),
+                (&ff, &one),
+                (&one, &ff),
+            ] {
+                let mut p1363 = r.clone();
+                p1363.extend(s);
+                assert!(p1363_to_der(curve, &p1363).is_err(), "{curve:?}");
+            }
+        }
+    }
 }

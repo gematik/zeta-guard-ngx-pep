@@ -569,6 +569,7 @@ pub(crate) fn asl_config(main_conf: &MainConfig) -> Result<AslConfig> {
         main_conf.asl_root_ca.clone(),
         main_conf.asl_ocsp.clone(),
         main_conf.asl_ocsp_ttl,
+        asl_file_path(&asl_conf_dir, &main_conf.asl_ocsp_signer_cert),
     )
 }
 

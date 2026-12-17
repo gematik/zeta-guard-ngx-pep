@@ -31,7 +31,8 @@ use asl::{
     initiate_handshake,
 };
 use async_compat::CompatExt;
-use http::Method;
+use http::header::{CONNECTION, CONTENT_LENGTH};
+use http::{Method, StatusCode};
 use nginx_sys::ngx_cycle;
 use ngx::core::Status;
 use ngx::http::{HTTPStatus, HttpModuleLocationConf, HttpModuleMainConf, Request};
@@ -43,10 +44,11 @@ use crate::capec::asl_capec;
 use crate::conf::MainConfig;
 use crate::error::{ToHttpResponse, ZetaAslResult};
 use crate::headers::pep_forwarded_element;
+use crate::log_format::escape_control;
 use crate::ocsp_cache::ocsp_cache;
 use crate::otel::{request_span, traced_outbound, traced_request};
 use crate::request_body::read_request_body;
-use crate::request_ops::RequestOps;
+use crate::request_ops::{InvalidRequestAddress, RequestOps};
 use crate::response::{Body, Response};
 use crate::session_cache::ShmSessionCache;
 use crate::{Module, ModuleCtx, SELF_URL_CV};
@@ -144,6 +146,17 @@ fn join_path(base: Url, target: &str) -> Result<Url> {
 // initialized in ngx_http_pep_init_worker, after fork
 pub static ASL_CLIENT: OnceLock<Client> = OnceLock::new();
 
+/// A host or scheme that the forwarding headers name and that cannot be part of an address is a
+/// bad request of the client (CAPEC 272), as it is a DPoP error on a `pep on` location. Any other
+/// failure to determine the address is an internal error.
+fn address_error(err: anyhow::Error) -> AslError {
+    if err.is::<InvalidRequestAddress>() {
+        AslError::BadRequest(err)
+    } else {
+        AslError::InternalError(err)
+    }
+}
+
 #[instrument(skip(request), fields(body=body.len()), err)]
 async fn handle_subrequest(
     request: &mut Request,
@@ -196,6 +209,28 @@ async fn handle_subrequest(
     let method = Method::from_bytes(method.as_bytes())
         .context("unparseable method")
         .map_err(AslError::BadRequest)?;
+    // The body is relayed as the bytes after the inner head: not decoded, and framed by their
+    // actual length. An inner request that announces anything else is refused. Forwarded, a
+    // length the body does not have would move the point where nginx sees the next request
+    // begin on the pooled loopback connection: HTTP request smuggling (CWE-444).
+    for header in inner_request.headers.iter() {
+        if header.name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(AslError::NotImplemented(anyhow!(
+                "inner request with Transfer-Encoding"
+            )));
+        }
+        if header.name.eq_ignore_ascii_case("content-length") {
+            let announced = str::from_utf8(header.value)
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok());
+            if announced != Some(body.len()) {
+                return Err(AslError::BadRequest(anyhow!(
+                    "inner request Content-Length does not match its body"
+                )));
+            }
+        }
+    }
+
     let client = ASL_CLIENT
         .get()
         .ok_or_else(|| anyhow!("ASL_CLIENT not initialized"))?;
@@ -208,6 +243,7 @@ async fn handle_subrequest(
     let url = join_path(Url::parse(url).context("unparseable base url")?, path)
         .map_err(|err| AslError::BadRequest(anyhow!("error resolving request target: {err}")))?;
 
+    let is_head = method == Method::HEAD;
     let (mut subrequest, span) = traced_outbound!(client, method, url, "inner_request");
 
     for header in inner_request.headers.iter() {
@@ -227,11 +263,12 @@ async fn handle_subrequest(
             // The client-chosen inner Host must not steer the loopback hop (e.g. nginx builds a
             // directory redirect's Location from it); it is pinned to the outer Host below.
             "host" => {}
-            // The relay frames the loopback request from the body it sends (below). A copied
-            // length or encoding announces bytes that never follow, and nginx then takes them
-            // from the next request on this pooled connection — HTTP request smuggling (CWE-444).
-            // hyper keeps a caller-set Content-Length even when the body is empty.
-            "content-length" | "transfer-encoding" => {}
+            // stated by the HTTP client, from the body it sends
+            "content-length" => {}
+            // Hop-by-hop: these describe the client's connection, not the loopback one. A copied
+            // `Connection: close` would discard the pooled connection after every request.
+            "connection" | "keep-alive" | "proxy-connection" | "te" | "trailer" | "upgrade"
+            | "expect" => {}
             _ => subrequest = subrequest.header(header.name, header.value),
         };
     }
@@ -244,7 +281,7 @@ async fn handle_subrequest(
 
     // A_28439: emit this PEP's RFC 7239 Forwarded element.
     let forwarded = {
-        let (scheme, host, port) = request.eigenurl_parts()?;
+        let (scheme, host, port) = request.eigenurl_parts().map_err(address_error)?;
         let authority = match port {
             Some(port) => format!("{host}:{port}"),
             None => host.to_string(),
@@ -264,15 +301,46 @@ async fn handle_subrequest(
     let status_code = status.as_u16();
     let reason = status.canonical_reason().unwrap_or("Unknown");
 
+    // The loopback hop's framing ends here: the body below is complete and already decoded, so
+    // its length is stated anew and hop-by-hop headers (RFC 9110 §7.6.1) are not passed on.
+    let nominated: Vec<String> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .collect();
+    // RFC 9110 §8.6: no body follows, and a Content-Length is the one a body would have had
+    let bodiless = is_head
+        || status == StatusCode::NOT_MODIFIED
+        || status == StatusCode::NO_CONTENT
+        || status.is_informational();
+
     // status
     response_bytes.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", status_code, reason).as_bytes());
     // headers
     for (name, value) in headers.iter() {
+        let hop_by_hop = matches!(
+            name.as_str(),
+            "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+        ) || nominated.iter().any(|nominee| nominee == name.as_str());
+        if hop_by_hop || (name == CONTENT_LENGTH && !bodiless) {
+            continue;
+        }
         // bytes; not necessarily utf-8
         response_bytes.extend_from_slice(name.as_str().as_bytes());
         response_bytes.extend_from_slice(b": ");
         response_bytes.extend_from_slice(value.as_bytes());
         response_bytes.extend_from_slice(b"\r\n");
+    }
+    if !bodiless {
+        response_bytes.extend_from_slice(format!("content-length: {}\r\n", bytes.len()).as_bytes());
     }
     // end of headers
     response_bytes.extend_from_slice(b"\r\n");
@@ -328,7 +396,8 @@ async fn asl_handler(request: &mut Request) -> ZetaAslResult<Response> {
     let path = request.path().to_string();
     let path = path.strip_suffix("/").unwrap_or(&path);
 
-    if path.starts_with("/CertData.") {
+    let is_cert_data = path.starts_with("/CertData.");
+    if is_cert_data {
         return handle_cert_data(request, path.to_string());
     }
     if request.method() != "POST" {
@@ -394,7 +463,11 @@ pub fn handler(request: &mut Request) -> Status {
                     if let Some(capec) = asl_capec(err) {
                         let capec_id = capec.id();
                         let capec_name = capec.name();
-                        let detail = tracing::field::display(&err);
+                        // The OTLP export has no formatter of its own, so escape the error
+                        // text here.
+                        let err_text = err.to_string();
+                        let err_text = escape_control(&err_text);
+                        let detail = tracing::field::display(&err_text);
                         let origin = "pep";
                         let clientIP = request.get_client_ip();
                         error!(
@@ -403,7 +476,7 @@ pub fn handler(request: &mut Request) -> Status {
                             attackDetection.detail=detail,
                             attackDetection.origin=origin,
                             attackDetection.clientIP=clientIP,
-                            "possible attack detected: {err}"
+                            "possible attack detected: {err_text}"
                         );
                     }
                 })
@@ -424,14 +497,34 @@ pub fn handler(request: &mut Request) -> Status {
 
 #[cfg(test)]
 mod tests {
-    use anyhow::Result;
+    use anyhow::{Result, anyhow};
+    use asl::AslError;
     use reqwest::Url;
 
-    use crate::asl::join_path;
+    use crate::asl::{address_error, join_path};
+    use crate::capec::{Capec, asl_capec};
+    use crate::request_ops::normalized_uri;
 
     // same shape as SELF_URL_CV
     fn base() -> Url {
         Url::parse("http://127.0.0.1:8003").expect("base url")
+    }
+
+    // A host that is no host name is the client's doing: a bad request, reported with a CAPEC.
+    #[test]
+    fn host_without_an_address_is_a_bad_request() {
+        let err = normalized_uri("http", "pep@evil.example", Some(80), "/").expect_err("refused");
+        let err = address_error(err);
+        assert!(matches!(err, AslError::BadRequest(_)), "{err:?}");
+        assert_eq!(Some(Capec::ProtocolManipulation), asl_capec(&err));
+    }
+
+    // Any other failure to determine the address is an internal error, not reported.
+    #[test]
+    fn other_address_errors_are_internal() {
+        let err = address_error(anyhow!("unable to determine eigenurl from Request"));
+        assert!(matches!(err, AslError::InternalError(_)), "{err:?}");
+        assert_eq!(None, asl_capec(&err));
     }
 
     #[test]

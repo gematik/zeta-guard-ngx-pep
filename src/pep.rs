@@ -56,8 +56,9 @@ use crate::headers::{
     ensure_user_info_upstream_header,
 };
 use crate::jwk_cache::JwkCacheOps;
+use crate::log_format::escape_control;
 use crate::otel::{request_span, traced_outbound, traced_request};
-use crate::request_ops::{ConfigOps, RequestOps, normalized_uri};
+use crate::request_ops::{ConfigOps, InvalidRequestAddress, RequestOps, normalized_uri};
 use crate::typify::{
     AccessTokenPayload, AccessTokenPayloadAud, AccessTokenPayloadPlatform, ClientData,
     ClientDataPlatform, DPoPProofJwtPayload, ZetaUserInfo,
@@ -500,7 +501,18 @@ async fn pep_handler<R: RequestOps + ConfigOps>(request: &mut R) -> ZetaResult<(
     let main_config = request.main_config()?;
     let location_config = request.location_config()?;
     let http_method = request.method();
-    let eigenurl: Uri = request.eigenurl_normalized()?;
+    // The address is built from forwarding headers the client can set. A host or scheme from which
+    // no address can be built (a path, `?`, `#` or `@` in the host, an unknown scheme without a
+    // port) is an attempt on the DPoP binding and is reported as one, with a CAPEC; as an
+    // internal error it would not be (see `zeta_capec`). Any other failure to determine the
+    // address stays an internal error.
+    let eigenurl: Uri = request.eigenurl_normalized().map_err(|err| {
+        if err.is::<InvalidRequestAddress>() {
+            ZetaError::DPoP(err)
+        } else {
+            ZetaError::Internal(err)
+        }
+    })?;
 
     let client_ip = request.get_client_ip().map(String::from);
 
@@ -667,7 +679,11 @@ pub fn handler(request: &mut Request) -> Status {
                 if let Some(capec) = zeta_capec(&err) {
                     let capec_id = capec.id();
                     let capec_name = capec.name();
-                    let detail = tracing::field::display(&err);
+                    // The error text can carry client values such as the `typ` of a DPoP proof;
+                    // the OTLP export has no formatter of its own, so escape it here.
+                    let err_text = err.to_string();
+                    let err_text = escape_control(&err_text);
+                    let detail = tracing::field::display(&err_text);
                     let origin = "pep";
                     let clientIP = request.get_client_ip();
                     error!(
@@ -676,7 +692,7 @@ pub fn handler(request: &mut Request) -> Status {
                         attackDetection.detail=detail,
                         attackDetection.origin=origin,
                         attackDetection.clientIP=clientIP,
-                        "possible attack detected: {err}"
+                        "possible attack detected: {err_text}"
                     );
                 }
                 let response = request
@@ -773,6 +789,55 @@ mod tests {
     fn make_jwt<T: Serialize>(mut header: Header, claims: T) -> String {
         header.kid = Some("kid".to_string());
         encode(&header, &claims, &EC_PRIVATE_KEY).expect("jwt")
+    }
+
+    /// A request whose handler stops at `eigenurl_normalized`, which fails with `error`.
+    async fn handler_result_for_address_error(
+        error: impl Fn() -> anyhow::Error + Send + 'static,
+    ) -> ZetaError {
+        let mut request = RequestMock::default();
+        request
+            .request
+            .expect_proxy_strips_present()
+            .returning(|| Some(true));
+        request
+            .request
+            .expect_ensure_header_out()
+            .returning(|_name, _value| Ok(()));
+        request
+            .request
+            .expect_method()
+            .returning(|| "GET".to_string());
+        request
+            .request
+            .expect_eigenurl_normalized()
+            .returning(move || Err(error()));
+
+        pep_handler(&mut request).await.expect_err("rejected")
+    }
+
+    // A host from which no address can be built is rejected as a DPoP error, which `zeta_capec`
+    // reports with a CAPEC; as an internal error it would not be reported.
+    #[tokio::test]
+    async fn host_without_an_address_is_reported_as_dpop_error() {
+        let err = handler_result_for_address_error(|| {
+            normalized_uri("http", "pep:8081/victim#", Some(8081), "/").expect_err("host refused")
+        })
+        .await;
+        assert!(matches!(err, ZetaError::DPoP(_)), "{err:?}");
+        assert!(zeta_capec(&err).is_some());
+    }
+
+    // Any other failure to determine the address (no usable host header, a path that is not
+    // UTF-8) is not an attack on the DPoP binding: an internal error, not reported.
+    #[tokio::test]
+    async fn other_address_errors_stay_internal() {
+        let err = handler_result_for_address_error(|| {
+            anyhow!("unable to determine eigenurl from Request")
+        })
+        .await;
+        assert!(matches!(err, ZetaError::Internal(_)), "{err:?}");
+        assert!(zeta_capec(&err).is_none());
     }
 
     #[rstest]

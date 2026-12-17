@@ -327,6 +327,8 @@ pub enum AslError {
     IllegalTracing, // Verwendung von ZETA-ASL-nonPU-Tracing in PU-Umgebung
     #[error("bad request: {0}")]
     BadRequest(#[source] anyhow::Error),
+    #[error("not implemented: {0}")]
+    NotImplemented(#[source] anyhow::Error),
     #[error("internal error: {0}")]
     InternalError(#[from] anyhow::Error),
 }
@@ -346,6 +348,7 @@ impl AslError {
             AslError::VerificationError => 500,
             AslError::IllegalTracing => 403,
             AslError::BadRequest(_) => 400,
+            AslError::NotImplemented(_) => 501,
             AslError::InternalError(_) => 500,
         }
     }
@@ -364,6 +367,7 @@ impl AslError {
             AslError::VerificationError => 100,
             AslError::IllegalTracing => 103,
             AslError::BadRequest(_) => 101,
+            AslError::NotImplemented(_) => 105,
             AslError::InternalError(_) => 102,
         }
     }

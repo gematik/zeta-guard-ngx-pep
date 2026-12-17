@@ -264,6 +264,89 @@ pub async fn asl_request(
     inner: &[u8],
     extra_headers: Option<HeaderMap<HeaderValue>>,
 ) -> Result<AslResponse> {
+    let decrypted_bitez = match asl_exchange(
+        access_token,
+        asl_session,
+        target,
+        dpop,
+        inner,
+        extra_headers,
+    )
+    .await?
+    {
+        Ok(decrypted_bitez) => decrypted_bitez,
+        Err(outer) => return Ok(outer),
+    };
+
+    let mut headers = [httparse::EMPTY_HEADER; 128];
+    let mut response = httparse::Response::new(&mut headers);
+    let parse_status = response.parse(&decrypted_bitez)?;
+
+    if parse_status.is_partial() {
+        anyhow::bail!("partial response");
+    }
+    let header_len = parse_status.unwrap();
+    let body: Vec<u8> = decrypted_bitez[header_len..].into();
+
+    let status = response.code.expect("code");
+    let reason = response.reason.expect("reason");
+    // inner success, just return Body (might be empty)
+    if (200..=299).contains(&status) {
+        return Ok(AslResponse::Body(body));
+    }
+
+    // inner redirection
+    if (300..=399).contains(&status) {
+        let location = str::from_utf8(
+            headers
+                .into_iter()
+                .find(|h| h.name.eq_ignore_ascii_case("location"))
+                .unwrap_or_else(|| panic!("redirection ({status}), but no location?"))
+                .value,
+        )
+        .expect("location value")
+        .to_string();
+
+        return Ok(AslResponse::Redirection((status, location)));
+    }
+
+    bail!("inner status: {} {}", status, reason);
+}
+
+/// The decrypted inner response as the PEP serialized it (status line, headers, body).
+pub async fn asl_request_raw(
+    tokens: &Tokens,
+    asl_session: &mut AslSession,
+    target: Url,
+    inner: &[u8],
+) -> Result<Vec<u8>> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "forwarded",
+        format!("for=\"{}\"", tokens.access_token_data.claims.ip_address).try_into()?,
+    );
+    let dpop = tokens.valid_dpop_proof("POST", target.join(&asl_session.cid)?.as_str())?;
+    asl_exchange(
+        &tokens.access_token,
+        asl_session,
+        target,
+        &dpop,
+        inner,
+        Some(headers),
+    )
+    .await?
+    .map_err(|outer| anyhow::anyhow!("no inner response: {outer:?}"))
+}
+
+/// Sends `inner` through the session; `Err` is an answer of the outer channel.
+async fn asl_exchange(
+    access_token: &str,
+    asl_session: &mut AslSession,
+    target: Url,
+    dpop: &str,
+    inner: &[u8],
+    extra_headers: Option<HeaderMap<HeaderValue>>,
+) -> Result<Result<Vec<u8>, AslResponse>> {
     let mut inner_enc = vec![0u8; inner.len() + SESSION_OVERHEAD];
     encrypt_request(
         &mut asl_session.state,
@@ -328,55 +411,23 @@ pub async fn asl_request(
         )?;
         asl_session.reg_ctr += 1;
 
-        let mut headers = [httparse::EMPTY_HEADER; 128];
-        let mut response = httparse::Response::new(&mut headers);
-        let parse_status = response.parse(&decrypted_bitez)?;
-
-        if parse_status.is_partial() {
-            anyhow::bail!("partial response");
-        }
-        let header_len = parse_status.unwrap();
-        let body: Vec<u8> = decrypted_bitez[header_len..].into();
-
-        let status = response.code.expect("code");
-        let reason = response.reason.expect("reason");
-        // inner success, just return Body (might be empty)
-        if (200..=299).contains(&status) {
-            return Ok(AslResponse::Body(body));
-        }
-
-        // inner redirection
-        if (300..=399).contains(&status) {
-            let location = str::from_utf8(
-                headers
-                    .into_iter()
-                    .find(|h| h.name.eq_ignore_ascii_case("location"))
-                    .unwrap_or_else(|| panic!("redirection ({status}), but no location?"))
-                    .value,
-            )
-            .expect("location value")
-            .to_string();
-
-            return Ok(AslResponse::Redirection((status, location)));
-        }
-
-        bail!("inner status: {} {}", status, reason);
+        return Ok(Ok(decrypted_bitez));
     }
 
     // outer error, try to decode it
     match content_type {
         "application/json" => {
             let err: HttpZetaErrorResponse = serde_json::from_slice(&response_bitez)?;
-            Ok(AslResponse::HttpError(err))
+            Ok(Err(AslResponse::HttpError(err)))
         }
         "application/cbor" => {
             let err: ErrorResponse = serde_cbor::from_slice(&response_bitez)?;
-            Ok(AslResponse::Error(err))
+            Ok(Err(AslResponse::Error(err)))
         }
         _ => {
             let response_text =
                 String::from_utf8(response_bitez.into()).unwrap_or("not utf8".to_string());
-            Ok(AslResponse::Other((status, response_text)))
+            Ok(Err(AslResponse::Other((status, response_text))))
         }
     }
 }

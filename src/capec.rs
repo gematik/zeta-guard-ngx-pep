@@ -87,6 +87,7 @@ pub fn asl_capec(err: &AslError) -> Option<Capec> {
         AslError::UnknownCID => None,
         AslError::BadRequest(_) => Some(Capec::ProtocolManipulation),
         AslError::VerificationError => None,
+        AslError::NotImplemented(_) => None,
         AslError::InternalError(_) => None,
     }
 }

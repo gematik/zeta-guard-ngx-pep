@@ -34,11 +34,11 @@
 # If no --target is passed, pep is built.
 
 ARG BASE_IMAGE_BUILD="rust:1.100.0-slim-bookworm"
-ARG NGINX_VERSION=1.31.9 # NOTE: keep in sync with .cargo/config.toml and .gitlab-ci.yml, and with the nginx contained in BASE_IMAGE_INGRESS (exact version)
+ARG NGINX_VERSION=1.31.11 # NOTE: keep in sync with .cargo/config.toml and .gitlab-ci.yml, and with the nginx contained in BASE_IMAGE_INGRESS (exact version)
 ARG HEADERS_MORE_VERSION=0.42 # tag *without v prefix*! (https://github.com/openresty/headers-more-nginx-module/tags)
 ARG BASE_IMAGE="nginx/nginx-unprivileged:$NGINX_VERSION-trixie-otel"
 ARG BASE_IMAGE_HSM_SIM="debian:bookworm"
-ARG BASE_IMAGE_INGRESS="nginx/nginx-ingress:5.8.0@sha256:08553c7ed978cb70dd85a081caa318d7fa96a7c732bd7eda287a49f6c5e61b3f" # NOTE: keep in sync with .gitlab-ci.yml, contained nginx (1.31.9, controller 5.8.0) must match NGINX_VERSION exactly
+ARG BASE_IMAGE_INGRESS="nginx/nginx-ingress:5.8.2@sha256:348734d73e0e9ef7437ccd704b6227dc458faa20145ac29ea90bd1ca9d17fc7b" # NOTE: keep in sync with .gitlab-ci.yml, contained nginx (1.31.11, controller 5.8.2) must match NGINX_VERSION exactly
 
 FROM ${BASE_IMAGE_BUILD} AS build-env
 ARG AZDO_CRATES_MIRROR_URL=""

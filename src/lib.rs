@@ -90,14 +90,82 @@ mod typify {
     include!(concat!(env!("OUT_DIR"), "/typify.rs"));
 }
 
+/// Escapes the characters that can end a log record or change how a log viewer shows it: control
+/// characters (C0, DEL, C1) and the Unicode line and paragraph separators. Error texts carry
+/// values of the request, such as the unsigned `kid` of an access token; unescaped, a line break
+/// in such a value would end the record and start one of the client's wording.
+pub fn escape_control(text: &str) -> std::borrow::Cow<'_, str> {
+    fn needs_escape(c: char) -> bool {
+        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+    }
+    if !text.chars().any(needs_escape) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    // `map` would need one type for both arms (`EscapeDefault` vs. `char`), i.e. a `String`
+    // per character; `fold` appends to one buffer instead.
+    let escaped = text
+        .chars()
+        .fold(String::with_capacity(text.len() + 8), |mut out, c| {
+            if needs_escape(c) {
+                out.extend(c.escape_default());
+            } else {
+                out.push(c);
+            }
+            out
+        });
+    std::borrow::Cow::Owned(escaped)
+}
+
+#[cfg(test)]
+mod escape_control_tests {
+    use std::borrow::Cow;
+
+    use super::escape_control;
+
+    #[test]
+    fn plain_text_is_borrowed() {
+        assert!(matches!(
+            escape_control("pdp: kid-1 not found ä€"),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn control_characters_and_separators_are_escaped() {
+        assert_eq!(
+            escape_control("a\nb\rc\td\u{1b}[31me\u{7f}f\u{85}g\u{2028}h\u{2029}i"),
+            r"a\nb\rc\td\u{1b}[31me\u{7f}f\u{85}g\u{2028}h\u{2029}i"
+        );
+    }
+
+    #[test]
+    fn backslashes_are_kept() {
+        assert_eq!(escape_control(r"a\nb"), r"a\nb");
+    }
+
+    // The unknown-kid error of the report: one line, the client's text stays inside it.
+    #[test]
+    fn forged_kid_stays_on_one_line() {
+        let kid = "test-kid\n2026-10-17T21:56:04.537791Z  INFO pep::request: forged";
+        let line =
+            escape_control(&format!("pep: internal error: pdp: {kid} not found")).into_owned();
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(line.ends_with(
+            r"test-kid\n2026-10-17T21:56:04.537791Z  INFO pep::request: forged not found"
+        ));
+    }
+}
+
+/// Writes one line to stdout, with control characters escaped (see [`escape_control`]).
 #[macro_export]
 macro_rules! log_debug {
     ( $($arg:tt)+ ) => {
-        println!($($arg)+)
+        println!("{}", $crate::escape_control(&format!($($arg)+)))
     };
 }
 
-// upstream macro uses < instead of <= erroneously
+// upstream macro uses < instead of <= erroneously; control characters are escaped (see
+// `escape_control`)
 #[macro_export]
 macro_rules! ngx_log_error {
     ( $level:expr, $log:expr, $($arg:tt)+ ) => {
@@ -106,7 +174,9 @@ macro_rules! ngx_log_error {
         if level <= unsafe { (*log).log_level } {
             let mut buf =
                 [const { ::core::mem::MaybeUninit::<u8>::uninit() }; ngx::log::LOG_BUFFER_SIZE];
-            let message = ngx::log::write_fmt(&mut buf, format_args!($($arg)+));
+            let text = format!($($arg)+);
+            let message =
+                ngx::log::write_fmt(&mut buf, format_args!("{}", $crate::escape_control(&text)));
             unsafe { ngx::log::log_error(level, log, 0, message) };
         }
     }
@@ -389,7 +459,7 @@ mod prod {
 
         let conf = Module::main_conf(cycle).expect("main conf");
 
-        log_debug!("conf={conf:#?}");
+        log_debug!("conf={conf:?}");
         log_debug!("initializing http client…");
         CLIENT.get_or_init(|| {
             ClientBuilder::new()

@@ -130,6 +130,8 @@ pub struct MainConfig {
     pub asl_root_ca: Option<String>,
     pub asl_ocsp: OcspMode,
     pub asl_ocsp_ttl: Duration,
+    /// PEM file with additional certificates trusted to sign OCSP responses.
+    pub asl_ocsp_signer_cert: Option<String>,
     pub shm_zone: *mut ngx_shm_zone_t,
 }
 
@@ -151,6 +153,7 @@ impl Default for MainConfig {
             asl_root_ca: None,
             asl_ocsp: Default::default(),
             asl_ocsp_ttl: Duration::from_hours(24), // A_24624-01 #1
+            asl_ocsp_signer_cert: None,
             shm_zone: ptr::null_mut(),
         }
     }
@@ -341,6 +344,15 @@ conf_handler!(pep_asl_ocsp_ttl, MainConfig, |conf: &mut MainConfig,
     conf.asl_ocsp_ttl = parse_duration("pep_asl_ocsp_ttl", 'm', val)?;
     Ok(ngx::core::NGX_CONF_OK)
 });
+
+conf_handler!(
+    pep_asl_ocsp_signer_cert,
+    MainConfig,
+    |conf: &mut MainConfig, val: &str| -> anyhow::Result<*mut c_char> {
+        conf.asl_ocsp_signer_cert = Some(non_empty("pep_asl_ocsp_signer_cert", val)?);
+        Ok(ngx::core::NGX_CONF_OK)
+    }
+);
 
 conf_handler!(pep_asl_testing, MainConfig, |conf: &mut MainConfig,
                                             val: &str|
@@ -613,7 +625,7 @@ conf_handler!(
     }
 );
 
-pub(crate) static mut NGX_HTTP_PEP_COMMANDS: [ngx_command_t; 24] = [
+pub(crate) static mut NGX_HTTP_PEP_COMMANDS: [ngx_command_t; 25] = [
     main_command!("pep_pdp_issuer", pep_pdp_issuer),
     main_command!("pep_popp_issuer", pep_popp_issuer),
     main_command!(
@@ -634,6 +646,7 @@ pub(crate) static mut NGX_HTTP_PEP_COMMANDS: [ngx_command_t; 24] = [
     main_command!("pep_asl_root_ca", pep_asl_root_ca),
     main_command!("pep_asl_ocsp", pep_asl_ocsp),
     main_command!("pep_asl_ocsp_ttl", pep_asl_ocsp_ttl),
+    main_command!("pep_asl_ocsp_signer_cert", pep_asl_ocsp_signer_cert),
     loc_command!("pep", pep),
     loc_command!("pep_require_aud", pep_require_aud),
     loc_command!("pep_require_scope", pep_require_scope),

@@ -84,8 +84,13 @@ async fn echo_ws_client_io(upgraded: Upgraded, msg: u8) -> Result<u8> {
     Ok(response)
 }
 
-// handshake → exchange msg → close
-pub async fn ws_request(uri: Uri, auth: &str, dpop: &str, msg: u8) -> Result<u8> {
+// TCP connect, HTTP/1.1 handshake, send an upgrade request for `protocol`
+async fn send_upgrade_request(
+    uri: &Uri,
+    auth: &str,
+    dpop: &str,
+    protocol: &str,
+) -> Result<Response<hyper::body::Incoming>> {
     let host = uri.host().context("host")?;
     let port = uri.port_u16().context("port")?;
     let hostport = format!("{host}:{port}");
@@ -94,7 +99,7 @@ pub async fn ws_request(uri: Uri, auth: &str, dpop: &str, msg: u8) -> Result<u8>
     let req = Request::builder()
         .header(HOST, &hostport)
         .uri(paq)
-        .header(UPGRADE, "echo")
+        .header(UPGRADE, protocol)
         .header(AUTHORIZATION, format!("DPoP {auth}"))
         .header("dpop", dpop)
         .body(Empty::<Bytes>::new())?;
@@ -115,7 +120,24 @@ pub async fn ws_request(uri: Uri, auth: &str, dpop: &str, msg: u8) -> Result<u8>
         }
     });
 
-    let res = sender.send_request(req).await?;
+    Ok(sender.send_request(req).await?)
+}
+
+// status of the answer to an upgrade request for `protocol`
+pub async fn upgrade_request_status(
+    uri: Uri,
+    auth: &str,
+    dpop: &str,
+    protocol: &str,
+) -> Result<StatusCode> {
+    Ok(send_upgrade_request(&uri, auth, dpop, protocol)
+        .await?
+        .status())
+}
+
+// handshake → exchange msg → close
+pub async fn ws_request(uri: Uri, auth: &str, dpop: &str, msg: u8) -> Result<u8> {
+    let res = send_upgrade_request(&uri, auth, dpop, "websocket").await?;
 
     if res.status() != StatusCode::SWITCHING_PROTOCOLS {
         panic!("server didn't upgrade: {}", res.status());
@@ -171,8 +193,7 @@ async fn echo_service(
             *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
             response
                 .headers_mut()
-                // willing to upgrade to the "echo" protocol, defined above
-                .insert(UPGRADE, HeaderValue::from_static("echo"));
+                .insert(UPGRADE, HeaderValue::from_static("websocket"));
             Ok(response)
         }
         _ => {

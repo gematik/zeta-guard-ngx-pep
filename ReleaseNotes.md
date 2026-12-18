@@ -2,9 +2,36 @@
 
 # Release Notes ZETA PEP
 
-## Release 1.2.4
+## Release 1.2.5
 
-## Release 1.2.3
+### fixed
+
+- ASL: an OCSP response is stapled only if its signature and validity period verify; it was
+  cached and stapled unchecked, so one substituted response broke the handshakes of verifying
+  clients for up to `pep_asl_ocsp_ttl`. The responder must sign with the CA from
+  `pep_asl_ca_cert` or a certificate that CA issued for OCSP signing; any other responder
+  certificate must be listed in the new directive `pep_asl_ocsp_signer_cert` (CWE-347).
+- A WebSocket location forwarded every `Upgrade` request, not only `websocket`. With an upstream
+  that accepts another protocol (for example `h2c` on Jetty or Undertow), a client with a valid
+  token got a tunnel to the upstream on which the PEP checks nothing.
+  - The `$connection_upgrade` map in `common.conf` yields `upgrade` only for
+    `Upgrade: websocket`, so no other upgrade is offered to the upstream.
+  - `proxy_headers.conf` no longer forwards `HTTP2-Settings`.
+  - Configurations with their own WebSocket locations should also reject other protocols there,
+    see the example in `misc/docker/nginx.conf`:
+    `if ($http_upgrade !~* "^(websocket)?$") { return 400; }`
+- Log lines on stdout and in the nginx error log escape control characters and Unicode line
+  separators (`\n`, `\r`, `\u{1b}`, `\u{2028}` …). A client could put a line break into a value
+  that reaches an error text, such as the unsigned `kid` of an access token, and so add log
+  lines of its own wording (CWE-117).
+
+### changed
+
+- bumps
+  - nginx to 1.31.11
+  - nginx-ingress 5.8.2
+
+## Release 1.2.4
 
 ### fixed
 
@@ -12,6 +39,11 @@
   `htu` with another address than the request's, so a proof for one path was accepted for others.
   The address is built from its parts now; a host or scheme that cannot be part of an address is
   refused (nginx's 500 page), and paths written differently (`|` or `%7C`) compare equal.
+
+## Release 1.2.3
+
+### fixed
+
 - ASL (hardening, CWE-444, HTTP request smuggling): `/CertData.*` and non-`POST` requests to
   `/ASL` discard an unread request body instead of leaving it on the connection for nginx to
   parse as the next request. The PEP's own connections to nginx are not pooled on this branch,

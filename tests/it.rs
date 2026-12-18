@@ -43,7 +43,7 @@ use ngx_pep::client::{
 mod common;
 use common::{NginxLease, TestContext, context, nginx};
 
-use crate::common::echo::{Echo, ws_request};
+use crate::common::echo::{Echo, upgrade_request_status, ws_request};
 use crate::common::typify::{ClientData, HttpZetaErrorResponse, ZetaUserInfo};
 
 #[rstest]
@@ -455,6 +455,84 @@ async fn websockets(
 
     echo_sever.abort();
     let _ = echo_sever.await;
+
+    Ok(())
+}
+
+/// A WebSocket location must only upgrade to `websocket`. With any other protocol that the
+/// upstream accepts (e.g. `h2c`), the client would get a tunnel past the PEP.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn upgrade_to_other_protocol_is_rejected(
+    #[future(awt)] context: &TestContext,
+    #[future(awt)] nginx: NginxLease,
+) -> Result<()> {
+    let echo_server = nginx.start_echo_server().await;
+
+    nginx.wait_ready().await?;
+    let target = nginx.url().await?.join("echo/ws/")?;
+    let target = target.as_str();
+
+    let access_token = context.access_token().await?;
+    let dpop = create_dpop_proof(
+        &context.registration,
+        "GET",
+        target,
+        Some(&Base64UrlUnpadded::encode_string(&Sha256::digest(
+            &access_token,
+        ))),
+        None,
+    )?;
+
+    for protocol in ["h2c", "x-unknown-protocol"] {
+        let status =
+            upgrade_request_status(target.parse()?, &access_token, &dpop, protocol).await?;
+        assert_eq!(http::StatusCode::BAD_REQUEST, status, "{protocol}");
+    }
+
+    echo_server.abort();
+    let _ = echo_server.await;
+
+    Ok(())
+}
+
+/// A WebSocket location that does not reject other protocols itself still must not offer the
+/// upgrade to the upstream: no `Connection: upgrade` and no `HTTP2-Settings`.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn upgrade_h2c_is_not_offered_to_upstream(
+    #[future(awt)] context: &TestContext,
+    #[future(awt)] nginx: NginxLease,
+) -> Result<()> {
+    let echo_server = nginx.start_echo_server().await;
+
+    nginx.wait_ready().await?;
+    let target = nginx.url().await?.join("echo/ws-headers/")?;
+
+    let access_token = context.access_token().await?;
+    let resp = get_with_dpop(
+        &context.registration,
+        context.client.clone(),
+        &access_token,
+        target,
+    )?
+    .header("upgrade", "h2c")
+    .header("connection", "Upgrade, HTTP2-Settings")
+    .header("HTTP2-Settings", "AAMAAABkAAQAAP__")
+    .send()
+    .await?;
+    assert_eq!(200, resp.status());
+
+    let echo: Echo = resp.json().await?;
+    let connection = echo.headers.get("connection").map(String::as_str);
+    assert!(
+        !connection.is_some_and(|c| c.to_ascii_lowercase().contains("upgrade")),
+        "{connection:?}"
+    );
+    assert!(!echo.headers.contains_key("http2-settings"));
+
+    echo_server.abort();
+    let _ = echo_server.await;
 
     Ok(())
 }

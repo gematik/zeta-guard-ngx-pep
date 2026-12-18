@@ -173,6 +173,17 @@ http \{
             include proxy_headers.conf;
             proxy_pass "http://127.1.33.7:{echo_port}/ws/";
 
+            if ($http_upgrade !~* "^(websocket)?$") \{ return 400; }
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+          }
+
+          # A WebSocket location without the `if`, to the plain echo endpoint: shows what an
+          # upstream receives for a non-WebSocket upgrade when the location does not reject it.
+          location /echo/ws-headers/ \{
+            include proxy_headers.conf;
+            proxy_pass "http://127.1.33.7:{echo_port}/";
+
             proxy_set_header Upgrade $http_upgrade;
             proxy_set_header Connection $connection_upgrade;
           }

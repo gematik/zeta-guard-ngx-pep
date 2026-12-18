@@ -340,6 +340,7 @@ extern "C" fn shared_zone_init(shm_zone: *mut ngx_shm_zone_t, _data: *mut c_void
                 main_conf.asl_root_ca.clone(),
                 main_conf.asl_ocsp.clone(),
                 main_conf.asl_ocsp_ttl,
+                asl_file_path(&asl_conf_dir, &main_conf.asl_ocsp_signer_cert),
             )
             .map(|config| {
                 if config.asl.is_default() {
